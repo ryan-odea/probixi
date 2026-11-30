@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import math
 import warnings
+from collections import deque
 from collections.abc import Sized
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import islice
 from typing import Iterable, Optional
@@ -537,7 +539,6 @@ def calibrate_threshold(
     tgrid = torch.linspace(
         threshold_grid_min, threshold_grid_max, n_steps, device=device, dtype=dtype
     )
-    thr_list = tgrid.tolist()
 
     # keep max(T), a T subsample and the counts per frame; each T map is then freed
     t_max_per_frame: list[float] = []
@@ -547,22 +548,34 @@ def calibrate_threshold(
     per_frame_cap = max(1, body_subsample // n_frames)
 
     def blob_counts(T: Tensor) -> list[int]:
-        # per threshold: 3 x 3 local maxima above it, >= size_min of the 9 above too
+        # per threshold: 3 x 3 local maxima above it, >= size_min of the 9 above too.
+        # A maximum is the largest masked value of its window, so it counts while
+        # the size_min-th largest masked value of the window exceeds the threshold.
         pooled = F.max_pool2d(T[None, None], kernel_size=3, stride=1, padding=1)
-        is_max = (T >= pooled[0, 0]) & mask
-        row: list[Tensor] = []
-        for thr in thr_list:
-            above = (T > thr) & mask
-            peaks = is_max & above
-            if size_min > 1:
-                local_size = 9.0 * F.avg_pool2d(
-                    above[None, None].to(dtype), kernel_size=3, stride=1, padding=1
-                )
-                peaks = peaks & (local_size[0, 0] >= float(size_min))
-            row.append(peaks.sum())
-        return torch.stack(row).tolist()
+        is_max = (T >= pooled[0, 0]) & mask & (T > tgrid[0])
+        rows, cols = torch.nonzero(is_max, as_tuple=True)
+        above = torch.where(mask & ~T.isnan(), T, float("-inf"))
+        padded = F.pad(above, (1, 1, 1, 1), value=float("-inf"))
+        window = torch.stack(
+            [padded[rows + dr, cols + dc] for dr in range(3) for dc in range(3)], dim=1
+        )
+        k = max(1, min(size_min, 9))
+        level = window.topk(k, dim=1).values[:, k - 1]
+        return (level[None, :] > tgrid[:, None]).sum(1).tolist()
 
     gen = torch.Generator(device="cpu").manual_seed(rng_seed)
+    # The draws depend only on the valid-pixel count, so a worker makes them in
+    # order while the frames are filtered; int32 gives the same permutation faster
+    n_body = int(mask.sum())
+    draws = ThreadPoolExecutor(max_workers=1)
+    pending = deque(
+        draws.submit(
+            lambda: torch.randperm(n_body, generator=gen, dtype=torch.int32)[
+                :per_frame_cap
+            ].long()
+        )
+        for _ in range(n_frames if n_body > per_frame_cap else 0)
+    )
     for f in frames:
         f = f.to(dtype=dtype, device=device)
         lm, lv = local_mean_var(
@@ -590,12 +603,13 @@ def calibrate_threshold(
         flat = T[mask]
         t_max_per_frame.append(float(flat.max()))
         if flat.numel() > per_frame_cap:
-            idx = torch.randperm(flat.numel(), generator=gen)[:per_frame_cap]
+            idx = pending.popleft().result()
             body_pieces.append(flat[idx.to(device)].cpu())
         else:
             body_pieces.append(flat.cpu())
         counts.append(blob_counts(T))
         mirrored.append(blob_counts(-T_min))
+    draws.shutdown()
 
     t_body = torch.cat(body_pieces)
     mu0, sigma0 = _empirical_null_central_matching(t_body)
