@@ -394,6 +394,12 @@ def _run_multi_gpu(device_list: list, opts: dict, refine, integrate) -> None:
     "camera length.",
 )
 @click.option(
+    "--accelerated-calibration",
+    is_flag=True,
+    help="Calibrate on the accelerated kernels the stream uses instead of the "
+    "reference ones: faster, but not bit-identical to a reference calibration.",
+)
+@click.option(
     "--cell-calibrate-after",
     type=int,
     default=200,
@@ -438,6 +444,7 @@ def main(
     int_radius: Optional[str],
     cell_calibrate: bool,
     cell_calibrate_after: int,
+    accelerated_calibration: bool,
 ) -> None:
     """Find peaks, index, and integrate every frame of a CrystFEL list file.
 
@@ -518,6 +525,7 @@ def main(
         integrate=integrate_cfg,
         cell_calibrate=cell_calibrate,
         cell_calibrate_after=cell_calibrate_after,
+        accelerated_calibration=accelerated_calibration,
         frame_screen_frac=0.0 if force_all else Probixi.frame_screen_frac,
     )
 
