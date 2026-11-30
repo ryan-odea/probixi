@@ -379,3 +379,34 @@ def test_refine_cell_reference_builds_its_jacobian_in_forward_mode(monkeypatch):
         out, _ = _refine_from_target(target, truth)
     assert out is not None and seen and set(seen) == {"forward-mode"}
     assert B_to_cell(out[0]).a == pytest.approx(50.5, rel=2e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_kernel_refines_frames_above_128_peaks_like_the_reference():
+    from probixi.indexer.refine import _axis_angle_to_rotation, refine_multiframe_known_B
+    from probixi.kernels import Engine, use_engine
+
+    pytest.importorskip("triton")
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    B = torch.diag(torch.tensor([1 / 60.0, 1 / 90.0, 1 / 150.0], device=dev))
+    A_list, q_list = [], []
+    for n in (300, 40):  # the large frame used to send the batch to the reference
+        A_true = _axis_angle_to_rotation(torch.randn(3, device=dev)) @ B
+        hkl = torch.randint(-12, 13, (n, 3), device=dev).float()
+        q_list.append(hkl @ A_true.T + 2e-4 * torch.randn(n, 3, device=dev))
+        A_list.append(
+            torch.stack(
+                [
+                    _axis_angle_to_rotation(0.01 * torch.randn(3, device=dev)) @ A_true
+                    for _ in range(4)
+                ]
+            )
+        )
+    with use_engine(Engine.REFERENCE):
+        ref = refine_multiframe_known_B(A_list, q_list)
+    with use_engine(Engine.ACCELERATED):
+        out = refine_multiframe_known_B(A_list, q_list)
+    for r, o in zip(ref, out):
+        torch.testing.assert_close(o.A, r.A, rtol=1e-5, atol=1e-7)
+        assert torch.equal(o.hkl, r.hkl) and torch.equal(o.n_indexed, r.n_indexed)

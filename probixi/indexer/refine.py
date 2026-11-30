@@ -291,6 +291,12 @@ def _empty_refine_result(device, dtype) -> RefineResult:
     )
 
 
+# Peaks per frame the Triton refinement takes. One frame above it sends its whole batch
+# to the torch reference, ~30x slower per call; the kernel agrees with the reference to
+# float rounding at 500 peaks.
+_KERNEL_MAX_PEAKS = 1024
+
+
 def refine_multiframe_known_B(
     A_init_per_frame: list[Tensor],
     q_obs_per_frame: list[Tensor],
@@ -310,7 +316,10 @@ def refine_multiframe_known_B(
         max_iters > 0
         and reassign_every > 0
         and all(0 < len(a) <= 128 and a.shape[1:] == (3, 3) for a in A_init_per_frame)
-        and all(0 < len(q) <= 128 and q.shape[1:] == (3,) for q in q_obs_per_frame)
+        and all(
+            0 < len(q) <= _KERNEL_MAX_PEAKS and q.shape[1:] == (3,)
+            for q in q_obs_per_frame
+        )
         and all(
             t.is_cuda
             and t.dtype == torch.float32
