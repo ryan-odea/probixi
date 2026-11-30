@@ -1673,7 +1673,9 @@ def _read_with(frames: Iterator[Tensor], engine: Optional[Engine]) -> Iterator[T
                     return
             yield item
     finally:
-        frames.close()
+        close = getattr(frames, "close", None)
+        if close is not None:
+            close()
 
 
 class _FrameSource:
