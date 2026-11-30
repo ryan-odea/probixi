@@ -340,6 +340,48 @@ def test_cpu_decoded_stack_reads_identically_on_gpu(tmp_path, compression, data)
     np.testing.assert_array_equal(frames.cpu().numpy(), data)
 
 
+def _two_file_list(tmp_path, data, **kwargs):
+    import h5py
+
+    paths = []
+    for k, part in enumerate((data[:7], data[7:])):
+        path = tmp_path / f"part{k}.h5"
+        with h5py.File(path, "w") as f:
+            f.create_dataset("entry/data/data", data=part, **kwargs)
+        paths.append(str(path))
+    lst = tmp_path / "parts.lst"
+    lst.write_text("\n".join(paths) + "\n")
+    return lst
+
+
+def test_iter_frames_indices_reads_scattered_frames_in_order(tmp_path):
+    data = _frames(12, 8, 6)
+    lst = _two_file_list(tmp_path, data)
+    indices = [1, 5, 6, 7, 11, 2]
+    frames = torch.stack(list(iter_frames(DataLoader(lst), indices=indices)))
+    np.testing.assert_array_equal(frames.numpy(), data[indices])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("codec", ["bitshuffle", "gzip", "lzf"])
+def test_scattered_device_reads_match_the_stack(tmp_path, codec):
+    import hdf5plugin
+
+    data = (_frames(12, 8, 6) * 10).astype(np.int16)
+    if codec == "bitshuffle":
+        kwargs = dict(chunks=(1, 8, 6), **hdf5plugin.Bitshuffle(cname="lz4"))
+    else:
+        kwargs = dict(chunks=(1, 8, 6), compression=codec, shuffle=True)
+    try:
+        lst = _two_file_list(tmp_path, data, **kwargs)
+    except ValueError as exc:  # an HDF5 build whose plugin cannot write
+        pytest.skip(f"cannot write {codec}: {exc}")
+    # files 7 frames long: some frames share a file, one run crosses the boundary
+    indices = [0, 2, 3, 4, 5, 6, 7, 8, 11]
+    frames = torch.stack(list(iter_frames(DataLoader(lst), device="cuda", indices=indices)))
+    np.testing.assert_array_equal(frames.cpu().numpy(), data[indices])
+
+
 def test_event_list_cxi_uses_original_event_axis(tmp_path):
     from types import SimpleNamespace
 

@@ -277,7 +277,43 @@ def _stage(d, start, end):
     return staged
 
 
-def _cpu_chunks(sources, layouts, fds):
+def _chunk_tables(sources, min_frames=4):
+    # Whole chunk index of each dataset that many frames come from, read in one
+    # pass; looking chunks up one at a time costs a random metadata read each
+    counts, by_key = {}, {}
+    for source, _ in sources:
+        if source.ndim == 3 and not source.is_virtual:
+            key = (source.file.filename, source.name)
+            counts[key] = counts.get(key, 0) + 1
+            by_key[key] = source
+    tables = {}
+    for key, n in counts.items():
+        if n < min_frames:
+            continue
+        source = by_key[key]
+        table = {}
+        try:
+            source.id.chunk_iter(
+                lambda c: table.__setitem__(
+                    c.chunk_offset[0], (c.byte_offset, c.size, c.filter_mask)
+                )
+            )
+        except (AttributeError, RuntimeError, ValueError):
+            continue
+        tables[key] = table
+    return tables
+
+
+def _chunk_info(source, i, tables):
+    # (byte offset, size, filter mask) of the chunk holding frame i
+    table = tables.get((source.file.filename, source.name)) if tables else None
+    if table is not None and i in table:
+        return table[i]
+    info = source.id.get_chunk_info_by_coord((i, 0, 0)[-source.ndim :])
+    return info.byte_offset, info.size, info.filter_mask
+
+
+def _cpu_chunks(sources, layouts, fds, tables=None):
     kinds = set(layouts.values())
     codecs = {k.codec for k in kinds}
     if "LZF" in codecs and len(kinds) > 1:
@@ -289,9 +325,9 @@ def _cpu_chunks(sources, layouts, fds):
     skipped, shuffled = (1 << len(layout.filters)) - 1, int(layout.filters[0][0] == 2)
     chunks = []
     for source, i in sources:
-        info = source.id.get_chunk_info_by_coord((i, 0, 0)[-source.ndim :])
-        raw = info.filter_mask == skipped and info.size == layout.frame_bytes
-        if info.size == 0 or (info.filter_mask and not raw):
+        offset, size, mask = _chunk_info(source, i, tables)
+        raw = mask == skipped and size == layout.frame_bytes
+        if size == 0 or (mask and not raw):
             raise Unsupported("unallocated or partially filtered chunk")
         name = source.file.filename
         if name not in fds:
@@ -299,9 +335,7 @@ def _cpu_chunks(sources, layouts, fds):
         codec = None if raw else layout.codec
         if codec == "LZF":
             raise Unsupported("LZF-compressed chunks are read by h5py")
-        chunks.append(
-            (fds[name], info.byte_offset, info.size, codec, (0, 0 if raw else shuffled))
-        )
+        chunks.append((fds[name], offset, size, codec, (0, 0 if raw else shuffled)))
     return replace(layout, codec=None), chunks
 
 
@@ -339,6 +373,116 @@ def _load_batches(pool, chunks, size, stride, ahead=3):
         empty = torch.empty((0, 4), dtype=torch.int64)
         # Same payload as pack(): host bytes, block table, copies, shuffle, checksums
         yield host.view(-1), empty, copies, [c[4] for c in batch], [None] * n
+
+
+def _raw_chunks(sources, layouts, fds, tables=None):
+    # (fd, offset, size, filter mask) of each chunk as stored, for any one layout
+    if len(set(layouts.values())) != 1:
+        raise Unsupported("mixed layouts in one selection")
+    chunks = []
+    for source, i in sources:
+        offset, size, mask = _chunk_info(source, i, tables)
+        if size == 0:
+            raise Unsupported("unallocated fill chunk")
+        name = source.file.filename
+        if name not in fds:
+            fds[name] = os.open(name, os.O_RDONLY)
+        chunks.append((fds[name], offset, size, mask))
+    return chunks
+
+
+def _pread(fd, offset, size):
+    raw = os.pread(fd, size, offset)
+    if len(raw) != size:
+        raise ValueError(f"chunk at byte {offset} holds {len(raw)} of {size} bytes")
+    return raw
+
+
+def _read_scattered(entries, chosen, ranges, strict, decoder_for, ahead=3):
+    # Producer over many [lo, hi) ranges: files stay open across ranges and chunks
+    # are read ahead in parallel, the same bytes read_direct_chunk returns
+    with ExitStack() as stack:
+        opened, fds = {}, {}
+        pool = stack.enter_context(ThreadPoolExecutor(len(os.sched_getaffinity(0))))
+        stack.callback(lambda: [os.close(fd) for fd in fds.values()])
+
+        datasets = {}
+
+        def open_dataset(filename, name):
+            if (filename, name) not in datasets:
+                if filename not in opened:
+                    opened[filename] = stack.enter_context(h5py.File(filename, "r"))
+                datasets[filename, name] = opened[filename][name]
+            return datasets[filename, name]
+
+        try:
+            sources = []
+            for lo, hi in ranges:
+                offset = 0
+                for filename in chosen:
+                    info = entries[filename]
+                    first, last = max(0, lo - offset), min(info.n_frames, hi - offset)
+                    offset += info.n_frames
+                    if first >= last:
+                        continue
+                    first += info.event_start
+                    last += info.event_start
+                    if info.events is not None:
+                        sources += [
+                            (open_dataset(info.filename, info.dataset.replace("%", n)), 0)
+                            for n in info.events[first:last]
+                        ]
+                    elif info.placements is not None:
+                        raise Unsupported("detector assembly")
+                    else:
+                        d = open_dataset(info.filename, info.dataset)
+                        sources += _frame_sources(d, first, last, open_dataset)
+            layouts = {}
+            for s, _ in sources:
+                key = s.name + "@" + s.file.filename
+                if key not in layouts:
+                    layouts[key] = Layout.read(s)
+            tables = _chunk_tables(sources)
+            inflated = _cpu_chunks(sources, layouts, fds, tables)
+            raw = (
+                None if inflated is not None else _raw_chunks(sources, layouts, fds, tables)
+            )
+        except Unsupported as exc:
+            if strict:
+                raise RuntimeError(str(exc)) from exc
+            for lo, hi in ranges:
+                yield from _read_batches(entries, chosen, lo, hi, strict, decoder_for)
+            return
+        if inflated is not None:
+            layout, chunks = inflated
+            stride = decoder_for(layout).stride
+            for payload in _load_batches(pool, chunks, layout.frame_bytes, stride):
+                yield layout, payload
+            return
+        layout = next(iter(layouts.values()))
+
+        def submit(i):
+            chunks = raw[i : i + 8]
+            futures = [pool.submit(_pread, *c[:3]) for c in chunks]
+            return sources[i : i + 8], chunks, futures
+
+        starts = iter(range(0, len(raw), 8))
+        pending = deque(submit(i) for i in islice(starts, ahead))
+        while pending:
+            selected, chunks, futures = pending.popleft()
+            pending.extend(submit(i) for i in islice(starts, 1))
+            raws = [(c[3], f.result()) for c, f in zip(chunks, futures)]
+            try:
+                parsed = [layout.blocks(r, mask) for mask, r in raws]
+                payload = pack(raws, parsed, decoder_for(layout))
+            except Unsupported as exc:
+                if strict:
+                    raise RuntimeError(str(exc)) from exc
+                yield None, np.stack(
+                    [np.asarray(s[i] if s.ndim == 3 else s[()]) for s, i in selected]
+                )
+                continue
+            yield layout, payload
 
 
 def _read_batches(entries, chosen, lo, hi, strict, decoder_for):
@@ -444,7 +588,17 @@ def _read_batches(entries, chosen, lo, hi, strict, decoder_for):
 
 
 def iter_gpu_frames(
-    loader, chosen, lo, hi, device, dtype, batch_size, prefetch, kernel, strict
+    loader,
+    chosen,
+    lo,
+    hi,
+    device,
+    dtype,
+    batch_size,
+    prefetch,
+    kernel,
+    strict,
+    ranges=None,
 ):
     q, stop = queue.Queue(max(1, prefetch)), threading.Event()
     sentinel = object()
@@ -468,9 +622,13 @@ def iter_gpu_frames(
     def produce():
         try:
             torch.cuda.set_device(index)  # new threads default to device 0
-            for item in _read_batches(
-                loader.metadata.files, chosen, lo, hi, strict, decoder_for
-            ):
+            files = loader.metadata.files
+            batches = (
+                _read_batches(files, chosen, lo, hi, strict, decoder_for)
+                if ranges is None
+                else _read_scattered(files, chosen, ranges, strict, decoder_for)
+            )
+            for item in batches:
                 if stop.is_set():
                     break
                 put(item)

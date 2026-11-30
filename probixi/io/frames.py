@@ -207,6 +207,18 @@ def _scan_cbf_files(paths: Sequence[str]) -> dict:
         return dict(zip(paths, pool.map(scan, paths)))
 
 
+def _index_runs(indices: Sequence[int]) -> list[tuple[int, int]]:
+    # [lo, hi) runs of consecutive indices, in the given order
+    runs: list[list[int]] = []
+    for i in indices:
+        i = int(i)
+        if runs and runs[-1][1] == i:
+            runs[-1][1] += 1
+        else:
+            runs.append([i, i + 1])
+    return [(a, b) for a, b in runs]
+
+
 _PREFETCH_SENTINEL = object()
 DECODE_WORKERS = 8  # CPU threads that read CBF files, doubled; also the HDF5 read block
 
@@ -404,6 +416,7 @@ def iter_frames(
     dtype: torch.dtype = torch.float32,
     batch_size: int = 1,
     prefetch: int = 2,
+    indices: Optional[Sequence[int]] = None,
 ) -> Iterator[Tensor]:
     """Yield frames from a loader as tensors, read ahead on a worker thread.
 
@@ -421,6 +434,10 @@ def iter_frames(
         Frames per yielded tensor.
     prefetch : int, default 2
         Batches the worker may read ahead.
+    indices : sequence of int, optional
+        Global frame indices to read in this order, in place of ``start`` and
+        ``stop``. One worker reads them all; on the device decoder, files stay
+        open and chunks are read ahead in parallel across gaps.
 
     Yields
     ------
@@ -443,6 +460,7 @@ def iter_frames(
     chosen = list(entries.keys())
     lo = int(start) if start is not None else 0
     hi = int(stop) if stop is not None else metadata.n_frames
+    ranges = None if indices is None else _index_runs(indices)
 
     from ..kernels import Engine, _engine, select
 
@@ -471,10 +489,23 @@ def iter_frames(
                     prefetch,
                     kernel,
                     _engine.get() is Engine.ACCELERATED,
+                    ranges,
                 )
             return
         if _engine.get() is Engine.ACCELERATED:
             raise RuntimeError("nvCOMP 5.x CUDA library is unavailable")
+    if ranges is not None:
+        for a, b in ranges:
+            yield from iter_frames(
+                loader,
+                start=a,
+                stop=b,
+                device=device,
+                dtype=dtype,
+                batch_size=batch_size,
+                prefetch=prefetch,
+            )
+        return
 
     nworkers = max(1, min(DECODE_WORKERS, os.cpu_count() or 4))
     if has_cbf:
