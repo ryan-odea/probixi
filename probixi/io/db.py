@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import math
 import warnings
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Union
 
@@ -411,6 +413,8 @@ class DuckDBOffloader(_StreamWriter):
         self._n_peak = 0
         self._seen: set[int] = set()
         self._recip_scale: dict[str, float] = {}  # lambda0 / frame lambda, by frame id
+        self._inserter: Optional[ThreadPoolExecutor] = None
+        self._inserting: Optional[Future] = None
 
     def __enter__(self) -> "DuckDBOffloader":
         # Rank 0 alone warns when the installed TorchSX cannot read this schema
@@ -424,12 +428,14 @@ class DuckDBOffloader(_StreamWriter):
         self._conn.execute(_SCHEMA)
         self._write_metadata_tables()
         self._conn.execute("COMMIT")
+        self._inserter = ThreadPoolExecutor(max_workers=1)
         return self
 
     def __exit__(self, *exc) -> None:
         if self._conn is None:
             return
         try:
+            self._drain()
             self._emit_unindexed()
             self._flush()
             self._write_calibration()
@@ -439,6 +445,9 @@ class DuckDBOffloader(_StreamWriter):
                 )
             self._conn.execute(_INDEXES)
         finally:
+            if self._inserter is not None:
+                self._inserter.shutdown()
+                self._inserter = None
             self._conn.close()
             self._conn = None
 
@@ -590,7 +599,27 @@ class DuckDBOffloader(_StreamWriter):
             or self._n_peak >= _FLUSH_ROWS
             or len(self._frame_rows) >= _FLUSH_ROWS
         ):
+            self._flush_behind()
+
+    def _flush_behind(self) -> None:
+        # Insert the buffered rows on the writer thread while the stream goes on;
+        # one flush at a time, so rows reach the database in write order
+        self._drain()
+        if self._inserter is None:
             self._flush()
+            return
+        batch = copy.copy(self)
+        self._frame_rows, self._crystal_rows = [], []
+        self._refl_chunks, self._peak_chunks = [], []
+        self._recip_scale = {}
+        self._n_refl = self._n_peak = 0
+        self._inserting = self._inserter.submit(batch._flush)
+
+    def _drain(self) -> None:
+        # Wait for the flush in flight; its error surfaces here
+        if self._inserting is not None:
+            inserting, self._inserting = self._inserting, None
+            inserting.result()
 
     def _write_metadata_tables(self) -> None:
         assert self._conn is not None

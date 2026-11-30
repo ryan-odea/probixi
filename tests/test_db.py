@@ -922,3 +922,35 @@ def test_version_is_the_source_trees_and_reaches_the_database(
         )
     finally:
         conn.close()
+
+
+def test_flushes_behind_the_stream_write_the_same_tables(
+    geometry_dict, cell, tmp_path, monkeypatch
+):
+    import probixi.io.db as db
+    from probixi.indexer import FrameIndexResult
+
+    monkeypatch.setattr(db, "_FLUSH_ROWS", 3)  # a flush every frame or two
+    files = {"selection": H5Info("a.h5", "/d", 12, (8, 8))}
+
+    def write(path, behind):
+        with DuckDBOffloader(path, geometry_dict, files=files) as out:
+            if not behind:
+                out._inserter.shutdown()
+                out._inserter = None
+            for i in range(0, 12, 2):  # every other frame indexed
+                crystals = [_make_index_result(cell, i)]
+                frame = FrameIndexResult(
+                    i, crystals, crystals[0].positions, crystals[0].intensities
+                )
+                out.write(frame)
+        with duckdb.connect(str(path), read_only=True) as conn:
+            return {
+                t: conn.execute(f"SELECT * FROM {t}").fetchall()
+                for t in ("frames", "crystals", "reflections", "peaks")
+            }
+
+    behind = write(tmp_path / "behind.duckdb", True)
+    inline = write(tmp_path / "inline.duckdb", False)
+    assert behind == inline
+    assert len(behind["frames"]) == 12 and len(behind["crystals"]) == 6
