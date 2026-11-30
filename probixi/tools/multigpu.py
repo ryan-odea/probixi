@@ -160,6 +160,7 @@ def merge_dbs(
     import duckdb
 
     from ..io import db as _db
+    from ..io.errmodel import calibrate_error_model
 
     out = Path(output_path)
     out.unlink(missing_ok=True)
@@ -187,6 +188,7 @@ def merge_dbs(
             finally:
                 conn.execute(f"DETACH {alias}")
         _db.calibrate_model_variance(conn)
+        calibrate_error_model(conn)
         conn.execute(  # serials renumbered in frame order across the parts
             "UPDATE frames SET serial = r.rn FROM ("
             "  SELECT frame_id, row_number() OVER (ORDER BY frame_index) AS rn"

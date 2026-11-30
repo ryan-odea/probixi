@@ -361,6 +361,9 @@ class DuckDBOffloader(_StreamWriter):
     calibrate_alpha : float or None, default 1e-3
         Largest ``enrich_p`` of a lattice in that fit, independent of the
         enrichment gate on the written lattices. None uses every lattice.
+    error_model : bool, default True
+        After that, write each reflection's error model (``err_a``, ``err_b``)
+        with :func:`~probixi.io.errmodel.calibrate_error_model`.
 
     Notes
     -----
@@ -386,6 +389,7 @@ class DuckDBOffloader(_StreamWriter):
         rank: int = 0,
         calibrate_model_var: bool = True,
         calibrate_alpha: Optional[float] = MODEL_VAR_ALPHA,
+        error_model: bool = True,
     ):
         super().__init__(
             path,
@@ -401,6 +405,8 @@ class DuckDBOffloader(_StreamWriter):
         self.calibrate_model_var = bool(calibrate_model_var)
         self.calibrate_alpha = calibrate_alpha
         self.model_var_scale: Optional[float] = None
+        self.error_model = bool(error_model)
+        self.error_model_record: Optional[dict] = None
         self._crystal_rows: list[tuple] = []
         self._frame_range = frame_range
         self._conn = None
@@ -437,6 +443,12 @@ class DuckDBOffloader(_StreamWriter):
                 self.model_var_scale = calibrate_model_variance(
                     self._conn, alpha=self.calibrate_alpha
                 )
+                if self.error_model:
+                    from .errmodel import calibrate_error_model
+
+                    self.error_model_record = calibrate_error_model(
+                        self._conn, alpha=self.calibrate_alpha
+                    )
             self._conn.execute(_INDEXES)
         finally:
             self._conn.close()
@@ -1180,7 +1192,8 @@ def recalibrate_model_variance(
 
     Divides ``background_model_var`` by ``integration.bg_model_var_scale``,
     clears the record and calls :func:`calibrate_model_variance`, all in one
-    transaction.
+    transaction. A database with an ``error_model`` gets it fitted again, with
+    the signal gain it records.
 
     Parameters
     ----------
@@ -1209,6 +1222,12 @@ def recalibrate_model_variance(
             cleared = ", ".join(f"{col} = NULL" for col in _MODEL_VAR_COLUMNS)
             conn.execute(f"UPDATE integration SET {cleared}")
         k = calibrate_model_variance(conn, alpha=alpha)
+        tables = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
+        if "error_model" in tables:
+            from .errmodel import calibrate_error_model
+
+            gain = conn.execute("SELECT signal_gain FROM error_model LIMIT 1").fetchone()
+            calibrate_error_model(conn, signal_gain=gain[0] if gain else None, alpha=alpha)
         conn.execute("COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")
