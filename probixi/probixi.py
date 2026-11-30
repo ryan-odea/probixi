@@ -1684,6 +1684,7 @@ class _FrameSource:
         self._indices = list(indices)
         self._cache: dict[int, Tensor] = {}
         self._full = False
+        self._compact: Optional[bool] = None  # whether the first frame fit 16 bits
 
     def __len__(self) -> int:
         return len(self._indices)
@@ -1711,7 +1712,10 @@ class _FrameSource:
         if free - frame.nbytes < max(_FRAME_CACHE_RESERVE * total, 4 << 30):
             self._full = True
             return
-        self._cache[index] = _exact_compact(frame)
+        kept = _exact_compact(frame) if self._compact is not False else frame.clone()
+        if self._compact is None:
+            self._compact = kept.dtype != frame.dtype
+        self._cache[index] = kept
 
 
 def _exact_compact(frame: Tensor) -> Tensor:
