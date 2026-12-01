@@ -239,7 +239,7 @@ class BlockConfig:
     enrich_alpha: float = 1e-3
     cell_calibrate: bool = True
     cell_calibrate_after: int = 200
-    accelerated_calibration: bool = False
+    accelerated_calibration: bool = True
     threads: Optional[int] = None
     quiet: bool = False
     db: bool = False
@@ -420,7 +420,7 @@ def run_data_parallel(
     enrich_alpha: float = 1e-3,
     cell_calibrate: bool = True,
     cell_calibrate_after: int = 200,
-    accelerated_calibration: bool = False,
+    accelerated_calibration: bool = True,
     threads_per_worker: Optional[int] = None,
     keep_parts: bool = False,
     quiet: bool = False,

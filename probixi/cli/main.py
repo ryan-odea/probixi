@@ -394,10 +394,11 @@ def _run_multi_gpu(device_list: list, opts: dict, refine, integrate) -> None:
     "camera length.",
 )
 @click.option(
-    "--accelerated-calibration",
-    is_flag=True,
-    help="Calibrate on the accelerated kernels the stream uses instead of the "
-    "reference ones: faster, but not bit-identical to a reference calibration.",
+    "--accelerated-calibration/--reference-calibration",
+    default=True,
+    show_default=True,
+    help="Calibrate on the kernels the stream uses (Triton on CUDA, the reference "
+    "kernels elsewhere), or on the reference kernels, reproducible bit for bit.",
 )
 @click.option(
     "--cell-calibrate-after",

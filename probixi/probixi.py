@@ -273,10 +273,12 @@ class Probixi:
         Relative edge shift above which a re-centring warns.
     cell_calibrate_alpha : float, default 1e-3
         Largest enrichment chance probability of a lattice whose cell is pooled.
-    accelerated_calibration : bool, default False
+    accelerated_calibration : bool, default True
         Run the calibration fits and seed indexing on the caller's backend, as
-        the stream does, instead of the reference kernels: faster, but the
-        calibration is not bit-identical to the reference one.
+        the stream does. Under the default ``AUTO`` engine this is Triton where
+        it is installed and the inputs are on CUDA, and the reference kernels
+        elsewhere. False runs the reference kernels, whose calibration is
+        reproducible bit for bit.
     seed, refine, cell_match, integrate : optional
         Indexer configurations; None takes each class's defaults.
     device : torch.device, optional
@@ -321,7 +323,7 @@ class Probixi:
     cell_calibrate_rounds: int = 2
     cell_calibrate_warn: float = 0.005
     cell_calibrate_alpha: float = 1e-3
-    accelerated_calibration: bool = False
+    accelerated_calibration: bool = True
     seed: Optional[SeedConfig] = None
     refine: Optional[RefineConfig] = None
     cell_match: Optional[CellMatchConfig] = None
@@ -1118,8 +1120,9 @@ class Probixi:
 
         Notes
         -----
-        The fits run on the reference kernels unless ``accelerated_calibration``.
-        Frames are read with the caller's backend, whose decoders are lossless.
+        The fits run on the caller's backend, or on the reference kernels when
+        ``accelerated_calibration`` is False. Frames are read with the caller's
+        backend, whose decoders are lossless.
         """
         self._read_engine = _engine.get()
         fits = self._read_engine if self.accelerated_calibration else Engine.REFERENCE
