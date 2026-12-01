@@ -359,3 +359,74 @@ def test_read_chunk_returns_none_for_an_unallocated_chunk(tmp_path):
         assert _read_chunk(d, 0) is not None
         assert _read_chunk(d, 1) is None
         assert np.array_equal(d[1], np.zeros((4, 4), dtype="u4"))
+
+
+def _bitshuffle_file(tmp_path, data):
+    import h5py
+
+    hdf5plugin = pytest.importorskip("hdf5plugin")
+    path = tmp_path / "bitshuffle.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset(
+            "entry/data/data",
+            data=data,
+            chunks=(1, *data.shape[1:]),
+            **hdf5plugin.Bitshuffle(cname="lz4"),
+        )
+    return path
+
+
+def test_a_zero_bitshuffle_block_size_reads_as_the_default_block(tmp_path):
+    import h5py
+
+    from probixi.io._compressed import Layout
+
+    data = (_frames(2, 96, 80) * 50).astype(np.int32)
+    path = _bitshuffle_file(tmp_path, data)
+    with h5py.File(path, "r+") as f:
+        d = f["entry/data/data"]
+        mask, raw = d.id.read_direct_chunk((0, 0, 0))
+        zero = raw[:8] + bytes(4) + raw[12:]
+        d.id.write_direct_chunk((1, 0, 0), zero, mask)
+        layout = Layout.read(d)
+        blocks, copies, shuffle, _ = layout.blocks(raw, mask)
+        got = layout.blocks(zero, mask)
+    np.testing.assert_array_equal(got[0], blocks)
+    assert got[1:3] == (copies, shuffle)
+    with h5py.File(path) as f:
+        np.testing.assert_array_equal(f["entry/data/data"][1], data[0])
+
+
+def test_a_chunk_header_the_device_path_rejects_falls_back_to_h5py(
+    tmp_path, monkeypatch
+):
+    import os
+    from types import SimpleNamespace
+
+    from probixi.io import _compressed
+
+    data = (_frames(12, 8, 6) * 10).astype(np.int16)
+    path = _bitshuffle_file(tmp_path, data)
+    lst = tmp_path / "run.lst"
+    lst.write_text(f"{path}\n")
+
+    def reject(self, raw, mask):
+        raise ValueError("invalid HDF5 compressed size/block header")
+
+    monkeypatch.setattr(_compressed.Layout, "blocks", reject)
+    if not hasattr(os, "sched_getaffinity"):
+        monkeypatch.setattr(
+            os, "sched_getaffinity", lambda pid: range(os.cpu_count()), raising=False
+        )
+    files = DataLoader(lst).metadata.files
+    with pytest.warns(UserWarning, match="h5py decodes it"):
+        batches = list(
+            _compressed._read_batches(
+                files, list(files), 0, 12, False, lambda layout: SimpleNamespace()
+            )
+        )
+    assert all(layout is None for layout, _ in batches)
+    frames = np.concatenate([np.asarray(b) for _, b in batches])
+    np.testing.assert_array_equal(frames, data)
+    with pytest.raises(RuntimeError, match="size/block header"):
+        list(_compressed._read_batches(files, list(files), 0, 12, True, None))
