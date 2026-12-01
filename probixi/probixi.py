@@ -59,7 +59,7 @@ from .peakfinding.noise import (
     calibrate_threshold,
     fit_photon_transfer,
 )
-from .peakfinding.noise.model import value_ok
+from .peakfinding.noise.model import flag_regions, value_ok
 
 PathLike = Union[str, Path]
 
@@ -763,7 +763,9 @@ class Probixi:
         max_adu = geom.parameters.get("max_adu") if geom else None
         if isinstance(max_adu, (int, float)):
             mask &= frame < float(max_adu)
-        mask &= value_ok(frame, self._value_flags())
+        mask &= value_ok(
+            frame, flag_regions(self._value_flags(), frame_size, mask.device)
+        )
         if geom is not None:
             _mask_panel_edges(mask, geom)
         for br in geom.bad_regions if geom else []:

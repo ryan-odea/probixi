@@ -335,6 +335,27 @@ def test_value_flagged_pixels_stay_out_of_the_stats_and_the_peak_mask():
     assert not bool(res.valid_mask[20, 30]) and bool(res.valid_mask[20, 31])
 
 
+def test_grouped_value_flags_match_one_test_per_entry():
+    from probixi.peakfinding.noise.model import FLAG_TESTS, flag_regions, value_ok
+
+    shape = (40, 64)
+    panels = [
+        (slice(r, r + 20), slice(c, c + 16)) for r in (0, 20) for c in range(0, 64, 16)
+    ]
+    flags = [(r, c, "flag_morethan", 900) for r, c in panels]
+    flags += [(slice(5, 30), slice(10, 50), "flag_morethan", 500)]
+    flags += [(r, c, "flag_lessthan", -5) for r, c in panels[:3]]
+    flags += [(slice(0, 40), slice(0, 64), "flag_equal", 7)]
+    g = torch.Generator().manual_seed(3)
+    frames = torch.randint(-20, 1000, (2, *shape), generator=g).to(DTYPE)
+    frames[0, 3, 3], frames[1, 8, 20], frames[0, 30, 60] = float("nan"), 7.0, 7.0
+    ref = torch.ones_like(frames, dtype=torch.bool)
+    for rows, cols, key, value in flags:
+        ref[..., rows, cols] &= FLAG_TESTS[key](frames[..., rows, cols], value)
+    assert len(flag_regions(flags, shape)) == 4
+    assert torch.equal(value_ok(frames, flag_regions(flags, shape)), ref)
+
+
 def _poisson_frames(shape, n, lam=0.3, seed=0):
     g = torch.Generator().manual_seed(seed)
     return [

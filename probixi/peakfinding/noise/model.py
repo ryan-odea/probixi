@@ -21,10 +21,24 @@ FLAG_TESTS = {
 }
 
 
-def value_ok(frame: Tensor, flags: Iterable[tuple]) -> Tensor:
-    ok = torch.ones_like(frame, dtype=torch.bool)
+def flag_regions(
+    flags: Iterable[tuple], frame_size: tuple[int, int], device=None
+) -> list[tuple[Tensor, str, float]]:
+    # one region per distinct test so per panel entries cost one launch
+    outside: dict[tuple, Tensor] = {}
     for rows, cols, key, value in flags:
-        ok[..., rows, cols] &= FLAG_TESTS[key](frame[..., rows, cols], value)
+        if (key, value) not in outside:
+            outside[(key, value)] = torch.ones(
+                frame_size, dtype=torch.bool, device=device
+            )
+        outside[(key, value)][rows, cols] = False
+    return [(out, key, value) for (key, value), out in outside.items()]
+
+
+def value_ok(frame: Tensor, regions: list[tuple[Tensor, str, float]]) -> Tensor:
+    ok = torch.ones_like(frame, dtype=torch.bool)
+    for outside, key, value in regions:
+        ok &= FLAG_TESTS[key](frame, value) | outside
     return ok
 
 
@@ -210,7 +224,7 @@ class NoiseModel(nn.Module):
         self.robust_update = bool(robust_update)
         self.robust_k = ROBUST_K
         self.robust_min_frames = ROBUST_MIN_FRAMES
-        self.value_flags = list(value_flags)
+        self.value_regions = flag_regions(value_flags, self.frame_size, device)
 
         self.pixel = PixelNoise(
             frame_size=frame_size, mode=mode, decay=decay, device=device, dtype=dtype
@@ -290,10 +304,10 @@ class NoiseModel(nn.Module):
 
     @torch.no_grad()
     def clean(self, frame: Tensor) -> tuple[Tensor, Optional[Tensor]]:
-        if not self.value_flags:
+        if not self.value_regions:
             return frame, None
         frame = frame.to(self.pixel.mean_)
-        ok = value_ok(frame, self.value_flags)
+        ok = value_ok(frame, self.value_regions)
         return torch.where(ok, frame, self.pixel.mean_), ok
 
     @torch.no_grad()
