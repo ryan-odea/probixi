@@ -13,6 +13,8 @@ from .lattice import B_to_cell
 
 # Levenberg-Marquardt rounds of refine_cell; hkl is reassigned between them
 CELL_ROUNDS = 2
+# Fewest crystals per refine_cells call that refine faster in one batch on CUDA
+_BATCH_MIN = 20
 
 
 @dataclass
@@ -127,18 +129,18 @@ def refine_cell(
     # LM over rotation and cell; returns (A, hkl, indexed, rmsd, improved) or None
     kernel = select("refine_cell", True)
     if kernel is not None:
-        return kernel.refine_batch(
-            [A],
-            [q],
-            [hkl],
-            [indexed],
+        return kernel.refine_analytic(
+            A,
+            q,
+            hkl,
+            indexed,
             template,
             q_tolerance,
             iters,
             edge_tolerance,
             angle_tolerance_rad,
-            [wavelength],
-        )[0]
+            wavelength,
+        )
     dtype, out_device = A.dtype, A.device
     device = torch.device("cpu")
     wd = torch.float32
@@ -273,12 +275,12 @@ def refine_cells(
     angle_tolerance_rad: float = math.radians(3.0),
     wavelength: Optional[list[Optional[float]]] = None,
 ) -> list[Optional[tuple[Tensor, Tensor, Tensor, float, bool]]]:
-    # refine_cell of each crystal in one batch on the accelerated backend
+    # refine_cell of each crystal or one accelerated batch from _BATCH_MIN crystals
     if not A:
         return []
     wavelength = wavelength or [None] * len(A)
-    kernel = select("refine_cell", True)
-    if kernel is not None:
+    kernel = select("refine_cells", True)
+    if kernel is not None and len(A) >= _BATCH_MIN:
         return kernel.refine_batch(
             A,
             q,

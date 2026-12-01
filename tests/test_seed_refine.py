@@ -415,13 +415,17 @@ def test_kernel_refines_frames_above_128_peaks_like_the_reference():
         assert torch.equal(o.hkl, r.hkl) and torch.equal(o.n_indexed, r.n_indexed)
 
 
+@pytest.mark.parametrize("batch_min", [1, 100])
 @pytest.mark.parametrize("wavelength", [None, 1.0])
 @pytest.mark.parametrize("lattice", ["hexagonal", "monoclinic", "triclinic"])
-def test_batched_cell_refinement_matches_each_crystal_refined_alone(
-    lattice, wavelength
+def test_cell_refinement_kernels_match_each_crystal_refined_alone(
+    lattice, wavelength, batch_min, monkeypatch
 ):
+    from probixi.indexer import refine
     from probixi.indexer.refine import refine_cells
     from probixi.kernels import Engine, use_engine
+
+    monkeypatch.setattr(refine, "_BATCH_MIN", batch_min)
 
     cell = {
         "hexagonal": CellParams(62.0, 62.0, 111.0, *map(math.radians, (90, 90, 120))),
