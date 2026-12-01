@@ -376,9 +376,11 @@ def test_scattered_device_reads_match_the_stack(tmp_path, codec):
         lst = _two_file_list(tmp_path, data, **kwargs)
     except ValueError as exc:  # an HDF5 build whose plugin cannot write
         pytest.skip(f"cannot write {codec}: {exc}")
-    # files 7 frames long: some frames share a file, one run crosses the boundary
+    # Files are 7 frames long so frames share files and one run crosses a boundary
     indices = [0, 2, 3, 4, 5, 6, 7, 8, 11]
-    frames = torch.stack(list(iter_frames(DataLoader(lst), device="cuda", indices=indices)))
+    frames = torch.stack(
+        list(iter_frames(DataLoader(lst), device="cuda", indices=indices))
+    )
     np.testing.assert_array_equal(frames.cpu().numpy(), data[indices])
 
 

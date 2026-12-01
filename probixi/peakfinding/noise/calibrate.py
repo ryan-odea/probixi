@@ -548,9 +548,7 @@ def calibrate_threshold(
     per_frame_cap = max(1, body_subsample // n_frames)
 
     def blob_counts(T: Tensor) -> list[int]:
-        # per threshold: 3 x 3 local maxima above it, >= size_min of the 9 above too.
-        # A maximum is the largest masked value of its window, so it counts while
-        # the size_min-th largest masked value of the window exceeds the threshold.
+        # Count per threshold the maxima whose window keeps size_min values above it
         pooled = F.max_pool2d(T[None, None], kernel_size=3, stride=1, padding=1)
         is_max = (T >= pooled[0, 0]) & mask & (T > tgrid[0])
         rows, cols = torch.nonzero(is_max, as_tuple=True)
@@ -564,8 +562,7 @@ def calibrate_threshold(
         return (level[None, :] > tgrid[:, None]).sum(1).tolist()
 
     gen = torch.Generator(device="cpu").manual_seed(rng_seed)
-    # The draws depend only on the valid-pixel count, so a worker makes them in
-    # order while the frames are filtered; int32 gives the same permutation faster
+    # A worker draws ahead in order since the draws depend only on the pixel count
     n_body = int(mask.sum())
     draws = ThreadPoolExecutor(max_workers=1)
     pending = deque(

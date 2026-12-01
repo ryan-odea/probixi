@@ -601,7 +601,7 @@ class Probixi:
         return sorted(random.Random(self.random_seed).sample(pool, min(k, len(pool))))
 
     def _frames_at(self, indices: Iterable[int]) -> Iterator[Tensor]:
-        # One reader over every index, in order; a contiguous run reads as a range
+        # One reader over every index in order with contiguous runs read as ranges
         idx = list(indices)
         if not idx:
             return
@@ -1663,7 +1663,7 @@ def _beamstop_qmin_from_histogram(
 
 
 def _read_with(frames: Iterator[Tensor], engine: Optional[Engine]) -> Iterator[Tensor]:
-    # Each read of a lazy frame iterator runs under engine; None keeps the caller's
+    # Run each read of the frame iterator under engine unless engine is None
     if engine is None:
         yield from frames
         return
@@ -1682,8 +1682,7 @@ def _read_with(frames: Iterator[Tensor], engine: Optional[Engine]) -> Iterator[T
 
 
 class _FrameSource:
-    # The first pass reads the frames from disk and keeps them on the CUDA device
-    # while it has _FRAME_CACHE_RESERVE free; later passes re-read only the rest.
+    # Keeps first pass frames on the CUDA device while _FRAME_CACHE_RESERVE stays free
     def __init__(self, pipeline: Probixi, indices: Iterable[int]):
         self._pipeline = pipeline
         self._indices = list(indices)
@@ -1724,7 +1723,7 @@ class _FrameSource:
 
 
 def _exact_compact(frame: Tensor) -> Tensor:
-    # A 16-bit integer copy when it converts back to the same frame, else a clone
+    # An int16 or uint16 copy when it converts back exactly or else a clone
     for dtype in (torch.uint16, torch.int16):
         small = frame.to(dtype)
         if torch.equal(small.to(frame.dtype), frame):

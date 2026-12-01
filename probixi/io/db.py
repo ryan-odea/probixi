@@ -602,8 +602,7 @@ class DuckDBOffloader(_StreamWriter):
             self._flush_behind()
 
     def _flush_behind(self) -> None:
-        # Insert the buffered rows on the writer thread while the stream goes on;
-        # one flush at a time, so rows reach the database in write order
+        # Insert the buffered rows on the writer thread one flush at a time
         self._drain()
         if self._inserter is None:
             self._flush()
@@ -616,7 +615,7 @@ class DuckDBOffloader(_StreamWriter):
         self._inserting = self._inserter.submit(batch._flush)
 
     def _drain(self) -> None:
-        # Wait for the flush in flight; its error surfaces here
+        # Wait for the flush in flight and raise its error here
         if self._inserting is not None:
             inserting, self._inserting = self._inserting, None
             inserting.result()

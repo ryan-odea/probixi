@@ -335,9 +335,7 @@ def _empty_refine_result(device, dtype) -> RefineResult:
     )
 
 
-# Peaks per frame the Triton refinement takes. One frame above it sends its whole batch
-# to the torch reference, ~30x slower per call; the kernel agrees with the reference to
-# float rounding at 500 peaks.
+# Most peaks per frame the Triton refinement takes before a batch falls back to torch
 _KERNEL_MAX_PEAKS = 1024
 
 

@@ -278,8 +278,7 @@ def _stage(d, start, end):
 
 
 def _chunk_tables(sources, min_frames=4):
-    # Whole chunk index of each dataset that many frames come from, read in one
-    # pass; looking chunks up one at a time costs a random metadata read each
+    # Read the whole chunk index once for each dataset that many frames come from
     counts, by_key = {}, {}
     for source, _ in sources:
         if source.ndim == 3 and not source.is_virtual:
@@ -305,7 +304,7 @@ def _chunk_tables(sources, min_frames=4):
 
 
 def _chunk_info(source, i, tables):
-    # (byte offset, size, filter mask) of the chunk holding frame i
+    # Byte offset size and filter mask of the chunk that holds frame i
     table = tables.get((source.file.filename, source.name)) if tables else None
     if table is not None and i in table:
         return table[i]
@@ -352,7 +351,7 @@ def _load(fd, offset, size, codec, out):
 
 
 def _raw_chunks(sources, layouts, fds, tables=None):
-    # (fd, offset, size, filter mask) of each chunk as stored, for any one layout
+    # File descriptor offset size and filter mask of each stored chunk of one layout
     if len(set(layouts.values())) != 1:
         raise Unsupported("mixed layouts in one selection")
     chunks = []

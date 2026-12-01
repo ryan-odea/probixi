@@ -208,7 +208,7 @@ def _scan_cbf_files(paths: Sequence[str]) -> dict:
 
 
 def _index_runs(indices: Sequence[int]) -> list[tuple[int, int]]:
-    # [lo, hi) runs of consecutive indices, in the given order
+    # Runs of consecutive indices in the given order
     runs: list[list[int]] = []
     for i in indices:
         i = int(i)
