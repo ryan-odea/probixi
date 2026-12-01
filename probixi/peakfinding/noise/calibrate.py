@@ -576,40 +576,42 @@ def calibrate_threshold(
         )
         for _ in range(n_frames if n_body > per_frame_cap else 0)
     )
-    for f in frames:
-        f = f.to(dtype=dtype, device=device)
-        lm, lv = local_mean_var(
-            f - mu,
-            mask,
-            local_inner_radius,
-            local_outer_radius,
-            clip_hi=LOCAL_BG_CLIP_K * var.sqrt(),
-        )
-        mean_eff = mu + lm
-        if flux_variance:
-            var_eff = flux_variance_floor(
-                noise_model, mean_eff, lv, var, floor_coef=flux_var_floor
+    try:
+        for f in frames:
+            f = f.to(dtype=dtype, device=device)
+            lm, lv = local_mean_var(
+                f - mu,
+                mask,
+                local_inner_radius,
+                local_outer_radius,
+                clip_hi=LOCAL_BG_CLIP_K * var.sqrt(),
             )
-        else:
-            var_eff = torch.maximum(var, lv)
-        z = torch.where(mask, (f - mean_eff) / var_eff.sqrt(), torch.zeros_like(f))
-        T: Optional[Tensor] = None
-        T_min: Optional[Tensor] = None
-        for k in kernels:
-            t = matched_filter_z(z, k, mask)
-            T = t if T is None else torch.maximum(T, t)
-            T_min = t if T_min is None else torch.minimum(T_min, t)
-        assert T is not None and T_min is not None
-        flat = T[mask]
-        t_max_per_frame.append(float(flat.max()))
-        if flat.numel() > per_frame_cap:
-            idx = pending.popleft().result()
-            body_pieces.append(flat[idx.to(device)].cpu())
-        else:
-            body_pieces.append(flat.cpu())
-        counts.append(blob_counts(T))
-        mirrored.append(blob_counts(-T_min))
-    draws.shutdown()
+            mean_eff = mu + lm
+            if flux_variance:
+                var_eff = flux_variance_floor(
+                    noise_model, mean_eff, lv, var, floor_coef=flux_var_floor
+                )
+            else:
+                var_eff = torch.maximum(var, lv)
+            z = torch.where(mask, (f - mean_eff) / var_eff.sqrt(), torch.zeros_like(f))
+            T: Optional[Tensor] = None
+            T_min: Optional[Tensor] = None
+            for k in kernels:
+                t = matched_filter_z(z, k, mask)
+                T = t if T is None else torch.maximum(T, t)
+                T_min = t if T_min is None else torch.minimum(T_min, t)
+            assert T is not None and T_min is not None
+            flat = T[mask]
+            t_max_per_frame.append(float(flat.max()))
+            if flat.numel() > per_frame_cap:
+                idx = pending.popleft().result()
+                body_pieces.append(flat[idx.to(device)].cpu())
+            else:
+                body_pieces.append(flat.cpu())
+            counts.append(blob_counts(T))
+            mirrored.append(blob_counts(-T_min))
+    finally:
+        draws.shutdown(cancel_futures=True)
 
     t_body = torch.cat(body_pieces)
     mu0, sigma0 = _empirical_null_central_matching(t_body)
