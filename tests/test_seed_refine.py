@@ -459,3 +459,20 @@ def test_cell_refinement_kernels_match_each_crystal_refined_alone(
         torch.testing.assert_close(o[0], r[0], rtol=1e-5, atol=1e-7)
         assert torch.equal(o[1], r[1].long()) and torch.equal(o[2], r[2])
         assert o[4] == r[4]
+
+
+def test_adam_step_matches_torch_adam_bit_for_bit():
+    from probixi.indexer.refine import _adam_step
+
+    g = torch.Generator().manual_seed(0)
+    grads = [torch.randn(4, 7, 3, generator=g) for _ in range(40)]
+    a = torch.zeros(4, 7, 3, requires_grad=True)
+    b = torch.zeros(4, 7, 3, requires_grad=True)
+    opt = torch.optim.Adam([a], lr=0.01)
+    m, v = torch.zeros_like(b), torch.zeros_like(b)
+    for t, grad in enumerate(grads, 1):
+        a.grad = grad.clone()
+        opt.step()
+        b.grad = grad.clone()
+        _adam_step(b, m, v, t, 0.01)
+    assert torch.equal(a, b)

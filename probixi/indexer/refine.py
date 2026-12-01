@@ -326,6 +326,19 @@ def _assign_hkls_padded(
     return hkl, indexed
 
 
+def _adam_step(
+    param: Tensor, m: Tensor, v: Tensor, step: int, lr: float, b1=0.9, b2=0.999
+) -> None:
+    # torch.optim.Adam's update, without the torch._dynamo import its constructor pays
+    with torch.no_grad():
+        g = param.grad
+        m.lerp_(g, 1 - b1)
+        v.mul_(b2).addcmul_(g, g, value=1 - b2)
+        denom = (v.sqrt() / (1 - b2**step) ** 0.5).add_(1e-8)
+        param.addcdiv_(m, denom, value=-(lr / (1 - b1**step)))
+    param.grad = None
+
+
 def _empty_refine_result(device, dtype) -> RefineResult:
     return RefineResult(
         A=torch.zeros(0, 3, 3, dtype=dtype, device=device),
@@ -416,7 +429,7 @@ def refine_multiframe_known_B(
             w_pad[f, :N_f] = 1.0
 
     omega = torch.zeros(F, K_max, 3, dtype=dtype, device=device, requires_grad=True)
-    optim = torch.optim.Adam([omega], lr=lr)
+    adam_m, adam_v = torch.zeros_like(omega), torch.zeros_like(omega)
 
     with torch.no_grad():
         hkl, indexed = _assign_hkls_padded(
@@ -454,9 +467,8 @@ def refine_multiframe_known_B(
         per_w = wmask.sum(dim=-1).clamp_min(1.0)
         loss = ((sq * wmask).sum(dim=-1) / per_w * cand_mask_f).sum()
 
-        optim.zero_grad(set_to_none=True)
         loss.backward()
-        optim.step()
+        _adam_step(omega, adam_m, adam_v, step + 1, lr)
 
     with torch.no_grad():
         R = _axis_angle_to_rotation(omega)
