@@ -65,12 +65,21 @@ def _box_kernels(radius: int, device: torch.device, dtype):
     return got
 
 
+def _box_sum_pool(xb: Tensor, radius: int) -> Tensor:
+    # the same window sums as two native pooling passes, which skip cuDNN's per-call setup
+    k = 2 * radius + 1
+    t = F.avg_pool2d(xb, (k, 1), stride=1, padding=(radius, 0), divisor_override=1)
+    return F.avg_pool2d(t, (1, k), stride=1, padding=(0, radius), divisor_override=1)
+
+
 @torch.no_grad()
 def _box_sum(x: Tensor, radius: int) -> Tensor:
     # (2r+1)^2 box sum with zero-pad edges, as two 1D ones-convolutions
     if radius < 1:
         return x.clone()
     xb = x.view(1, 1, *x.shape) if x.ndim == 2 else x.unsqueeze(1)
+    if x.is_cuda:
+        return _box_sum_pool(xb, radius).reshape(x.shape)
     kr, kc = _box_kernels(radius, x.device, x.dtype)
     t = F.conv2d(F.pad(xb, (0, 0, radius, radius)), kr)
     t = F.conv2d(F.pad(t, (radius, radius, 0, 0)), kc)

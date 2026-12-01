@@ -594,3 +594,14 @@ def test_mask_touch_counts_flags_pixels_next_to_the_mask_or_edge():
     valid = torch.ones(6, 6, dtype=torch.bool)
     valid[4, 1] = False
     assert mask_touch_counts(labels, 3, valid).tolist() == [2, 0, 1]
+
+
+def test_pooled_box_sum_matches_the_convolution_box_sum():
+    from probixi.peakfinding.peaks.neighborhood import _box_sum, _box_sum_pool
+
+    g = torch.Generator().manual_seed(0)
+    for shape in [(37, 53), (3, 41, 29)]:
+        m = (torch.rand(*shape, generator=g) > 0.1).float()
+        for r in (1, 3, 7):
+            mb = m.view(1, 1, *shape) if m.ndim == 2 else m.unsqueeze(1)
+            assert torch.equal(_box_sum_pool(mb, r).reshape(shape), _box_sum(m, r))
