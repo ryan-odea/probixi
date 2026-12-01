@@ -436,8 +436,8 @@ def iter_frames(
         Batches the worker may read ahead.
     indices : sequence of int, optional
         Global frame indices to read in this order, in place of ``start`` and
-        ``stop``. One worker reads them all; on the device decoder, files stay
-        open and chunks are read ahead in parallel across gaps.
+        ``stop``. One worker reads them all. On the device decoder, chunks
+        are read ahead in parallel across gaps.
 
     Yields
     ------
