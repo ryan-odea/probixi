@@ -34,9 +34,11 @@ class PanelNoise(NoiseStats):
         super().__init__((n_panels,), mode, decay, device, dtype)
 
         valid = panel_map >= 0
+        # counted on the CPU since MPS serialises a few-bin bincount over every pixel
         pixels_per_panel = torch.bincount(
-            panel_map[valid].flatten().to(torch.long), minlength=n_panels
-        ).to(dtype)
+            panel_map[valid].flatten().to(device="cpu", dtype=torch.long),
+            minlength=n_panels,
+        ).to(device=device, dtype=dtype)
 
         self.register_buffer("panel_map", panel_map)
         self.register_buffer("pixels_per_panel", pixels_per_panel)
