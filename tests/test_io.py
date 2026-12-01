@@ -354,12 +354,26 @@ def _two_file_list(tmp_path, data, **kwargs):
     return lst
 
 
-def test_iter_frames_indices_reads_scattered_frames_in_order(tmp_path):
+def test_iter_frames_indices_reads_scattered_frames_in_order(tmp_path, monkeypatch):
+    import probixi.io.frames as frames_mod
+
     data = _frames(12, 8, 6)
     lst = _two_file_list(tmp_path, data)
+    loader = DataLoader(lst)
+    opened = []
+    real_file = frames_mod.h5py.File
+    monkeypatch.setattr(
+        frames_mod.h5py,
+        "File",
+        lambda p, *a, **k: opened.append(p) or real_file(p, *a, **k),
+    )
     indices = [1, 5, 6, 7, 11, 2]
-    frames = torch.stack(list(iter_frames(DataLoader(lst), indices=indices)))
+    frames = torch.stack(list(iter_frames(loader, indices=indices)))
     np.testing.assert_array_equal(frames.numpy(), data[indices])
+    assert len(opened) == 3
+    batches = list(iter_frames(loader, indices=indices, batch_size=4))
+    assert [len(b) for b in batches] == [4, 2]
+    np.testing.assert_array_equal(torch.cat(batches).numpy(), data[indices])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

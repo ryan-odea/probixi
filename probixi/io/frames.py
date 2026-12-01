@@ -4,10 +4,11 @@ import os
 import queue
 import threading
 import warnings
+from bisect import bisect_right
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from itertools import islice
+from itertools import accumulate, islice
 from pathlib import Path
 from typing import Iterator, Optional, Sequence, Union
 
@@ -223,9 +224,26 @@ _PREFETCH_SENTINEL = object()
 DECODE_WORKERS = 8  # CPU threads that read CBF files, doubled; also the HDF5 read block
 
 
-def _iter_file_frames(info, f_lo, f_hi, window, stop):
-    f_lo += info.event_start
-    f_hi += info.event_start
+def _file_runs(entries, chosen, runs) -> list[tuple[str, list[tuple[int, int]]]]:
+    # each stretch of runs that stays in one file as the file and its local runs
+    starts = list(
+        accumulate((int(entries[name].n_frames) for name in chosen), initial=0)
+    )
+    out: list[tuple[str, list[tuple[int, int]]]] = []
+    for lo, hi in runs:
+        k = max(0, bisect_right(starts, lo) - 1)
+        while k < len(chosen) and starts[k] < hi:
+            a, b = max(lo, starts[k]) - starts[k], min(hi, starts[k + 1]) - starts[k]
+            if a < b:
+                if out and out[-1][0] == chosen[k]:
+                    out[-1][1].append((a, b))
+                else:
+                    out.append((chosen[k], [(a, b)]))
+            k += 1
+    return out
+
+
+def _iter_file_frames(info, runs, window, stop):
     with h5py.File(info.filename, "r") as f:
         dset = None
         if info.placements is None and info.events is None:
@@ -235,22 +253,23 @@ def _iter_file_frames(info, f_lo, f_hi, window, stop):
                     f"{info.dataset!r} in {info.filename} is not an HDF5 dataset"
                 )
             dset = node
-        i = f_lo
-        while i < f_hi and not stop.is_set():
-            end = min(i + window, f_hi)
-            if dset is not None:
-                block = np.asarray(dset[i:end])
-                for k in range(block.shape[0]):
-                    yield block[k]
-            elif info.events is not None:
-                for name in info.events[i:end]:
-                    yield np.asarray(f[info.dataset.replace("%", name)])
-            else:
-                assert info.placements is not None
-                block = assemble_batch(f, i, end, info.placements, info.frame_shape)
-                for k in range(block.shape[0]):
-                    yield block[k]
-            i = end
+        for f_lo, f_hi in runs:
+            i, f_hi = f_lo + info.event_start, f_hi + info.event_start
+            while i < f_hi and not stop.is_set():
+                end = min(i + window, f_hi)
+                if dset is not None:
+                    block = np.asarray(dset[i:end])
+                    for k in range(block.shape[0]):
+                        yield block[k]
+                elif info.events is not None:
+                    for name in info.events[i:end]:
+                        yield np.asarray(f[info.dataset.replace("%", name)])
+                else:
+                    assert info.placements is not None
+                    block = assemble_batch(f, i, end, info.placements, info.frame_shape)
+                    for k in range(block.shape[0]):
+                        yield block[k]
+                i = end
 
 
 def _read_cbf_raw(path):
@@ -312,15 +331,7 @@ def _device_frames(item, kernel, device, dtype):
     return frames
 
 
-def _iter_cbf(entries, chosen, lo, hi, pool, window, read=read_cbf):
-    paths, offset = [], 0
-    for name in chosen:
-        info = entries[name]
-        if offset >= hi:
-            break
-        if isinstance(info, CbfInfo) and offset >= lo:
-            paths.append(info.filename)
-        offset += info.n_frames
+def _iter_cbf(paths, pool, window, read=read_cbf):
     paths = iter(paths)
     pending = deque(pool.submit(read, path) for path in islice(paths, window))
     while pending:
@@ -331,8 +342,7 @@ def _iter_cbf(entries, chosen, lo, hi, pool, window, read=read_cbf):
 def _prefetch_worker(
     entries: dict,
     chosen: list,
-    lo: int,
-    hi: int,
+    runs: list[tuple[int, int]],
     q: queue.Queue,
     batch_size: int,
     stop: threading.Event,
@@ -371,34 +381,34 @@ def _prefetch_worker(
         except TypeError:
             return torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32))
 
-    cbf_frames = _iter_cbf(
-        entries, chosen, lo, hi, pool, window, _read_cbf_raw if on_device else read_cbf
-    )
     try:
-        offset = 0
+        segments = _file_runs(entries, chosen, runs)
+        cbf_frames = _iter_cbf(
+            [
+                entries[n].filename
+                for n, _ in segments
+                if isinstance(entries[n], CbfInfo)
+            ],
+            pool,
+            window,
+            _read_cbf_raw if on_device else read_cbf,
+        )
         buf: list[np.ndarray] = []
-        for fname in chosen:
+        for fname, local in segments:
             if stop.is_set():
                 break
             info = entries[fname]
-            n = int(info.n_frames)
-            f_lo = max(0, lo - offset)
-            f_hi = min(n, hi - offset)
-            if f_lo < f_hi:
-                frames = (
-                    [next(cbf_frames)]
-                    if isinstance(info, CbfInfo)
-                    else _iter_file_frames(info, f_lo, f_hi, window, stop)
-                )
-                for arr in frames:
-                    buf.append(arr)
-                    if len(buf) >= batch_size:
-                        if not _put(_emit(buf[:batch_size])):
-                            return
-                        buf = buf[batch_size:]
-            offset += n
-            if offset >= hi:
-                break
+            frames = (
+                [next(cbf_frames)]
+                if isinstance(info, CbfInfo)
+                else _iter_file_frames(info, local, window, stop)
+            )
+            for arr in frames:
+                buf.append(arr)
+                if len(buf) >= batch_size:
+                    if not _put(_emit(buf[:batch_size])):
+                        return
+                    buf = buf[batch_size:]
         if buf and not stop.is_set():
             _put(_emit(buf))
     except Exception as exc:  # noqa: BLE001 -- forward worker failures to the consumer
@@ -494,19 +504,6 @@ def iter_frames(
             return
         if _engine.get() is Engine.ACCELERATED:
             raise RuntimeError("nvCOMP 5.x CUDA library is unavailable")
-    if ranges is not None:
-        for a, b in ranges:
-            yield from iter_frames(
-                loader,
-                start=a,
-                stop=b,
-                device=device,
-                dtype=dtype,
-                batch_size=batch_size,
-                prefetch=prefetch,
-            )
-        return
-
     nworkers = max(1, min(DECODE_WORKERS, os.cpu_count() or 4))
     if has_cbf:
         nworkers *= 2  # file reads wait on the filesystem: more in flight than cores
@@ -523,8 +520,7 @@ def iter_frames(
         args=(
             entries,
             chosen,
-            lo,
-            hi,
+            ranges if ranges is not None else [(lo, hi)],
             q,
             8 if cbf_kernel else batch_size,  # CBF files per device decode
             stop_event,
