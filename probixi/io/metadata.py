@@ -42,6 +42,11 @@ class H5Info:
         Names that ``%`` stands for, one frame each.
     photon_energy_eV : list[float], optional
         Per-event photon energies in eV from a ``photon_energy = /%/...`` path.
+    saved : list[int], optional
+        Events whose chunks were written, when some of a chunked stack never
+        was, as when a detector saves only hits. Reading an unwritten event
+        returns the fill value. ``None`` when every event was written or the
+        storage cannot tell.
     """
 
     filename: str
@@ -54,6 +59,7 @@ class H5Info:
     source_n_frames: Optional[int] = None
     events: Optional[list[str]] = None
     photon_energy_eV: Optional[list[float]] = None
+    saved: Optional[list[int]] = None
 
 
 @dataclass
@@ -134,6 +140,21 @@ def scan_cbf(path: PathLike) -> CbfInfo:
     )
 
 
+def _saved_events(d: h5py.Dataset) -> Optional[list[int]]:
+    # Events with a written chunk or None when all were or the chunking cannot tell
+    if d.is_virtual or d.chunks is None or d.ndim != 3 or d.chunks[0] != 1:
+        return None
+    per_event = 1
+    for size, chunk in zip(d.shape[1:], d.chunks[1:]):
+        per_event *= -(-size // chunk)
+    n = d.id.get_num_chunks()
+    if n == d.shape[0] * per_event:
+        return None
+    if per_event == 1:
+        return sorted(d.id.get_chunk_info(i).chunk_offset[0] for i in range(n))
+    return sorted({d.id.get_chunk_info(i).chunk_offset[0] for i in range(n)})
+
+
 def scan_h5(path: PathLike, geometry: Optional[Geometry] = None) -> H5Info:
     """Locate the frames of one HDF5 file by the geometry's ``data`` and ``dimN``.
 
@@ -144,6 +165,7 @@ def scan_h5(path: PathLike, geometry: Optional[Geometry] = None) -> H5Info:
     if layout is None or layout.data_path is None:
         with h5py.File(path, "r") as f:
             dataset_path, shape = _find_frame_dataset(f)
+            saved = _saved_events(f[dataset_path])
         return H5Info(
             filename=str(path),
             dataset=dataset_path,
@@ -151,6 +173,7 @@ def scan_h5(path: PathLike, geometry: Optional[Geometry] = None) -> H5Info:
             frame_shape=tuple(shape[1:]),
             raw_shape=tuple(shape),
             placements=None,
+            saved=saved,
         )
 
     assert geometry is not None  # layout is non-None, so geometry was too
@@ -163,6 +186,7 @@ def scan_h5(path: PathLike, geometry: Optional[Geometry] = None) -> H5Info:
                 f"data path {layout.data_path!r} is not a dataset in {path}"
             )
         raw_shape = tuple(int(s) for s in node.shape)
+        saved = _saved_events(node)
 
     needs_assembly = (
         bool(layout.fixed)
@@ -177,6 +201,7 @@ def scan_h5(path: PathLike, geometry: Optional[Geometry] = None) -> H5Info:
             frame_shape=(int(raw_shape[1]), int(raw_shape[2])),
             raw_shape=raw_shape,
             placements=None,
+            saved=saved,
         )
 
     placements = build_placements(geometry)
@@ -189,6 +214,7 @@ def scan_h5(path: PathLike, geometry: Optional[Geometry] = None) -> H5Info:
                 frame_shape=(int(raw_shape[1]), int(raw_shape[2])),
                 raw_shape=raw_shape,
                 placements=None,
+                saved=saved,
             )
         raise ValueError(f"could not derive panel layout for {path}")
     n_frames = int(raw_shape[layout.event_axis]) if layout.event_axis is not None else 1

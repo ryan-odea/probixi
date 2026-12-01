@@ -38,6 +38,17 @@ _BSHUF_FILTER_ID = 32008
 _BSHUF_LZ4 = 2
 
 
+def _runs(events: list[int]) -> list[tuple[int, int]]:
+    # Start and stop of each run of consecutive sorted events
+    runs: list[tuple[int, int]] = []
+    for e in events:
+        if runs and runs[-1][1] == e:
+            runs[-1] = (runs[-1][0], e + 1)
+        else:
+            runs.append((e, e + 1))
+    return runs
+
+
 class DataLoader:
     """Resolve the listed files, geometry and cell before frames are read.
 
@@ -109,6 +120,7 @@ class DataLoader:
         cache = _scan_cbf_files([path for path, _, _ in parsed])
         positions: dict[str, dict[str, int]] = {}
         previous = None
+        unsaved = 0
         for entry, (path, name, event) in zip(entries, parsed):
             try:
                 if path not in cache:
@@ -147,6 +159,21 @@ class DataLoader:
                 info = replace(
                     info, event_start=event, source_n_frames=info.n_frames, n_frames=1
                 )
+            saved = getattr(info, "saved", None)
+            if event is None and saved is not None:
+                unsaved += info.n_frames - len(saved)
+                for first, last in _runs(saved):
+                    total_frames += last - first
+                    key = entry if entry not in files else f"{entry}#{len(files)}"
+                    files[key] = replace(
+                        info,
+                        event_start=first,
+                        source_n_frames=info.n_frames,
+                        n_frames=last - first,
+                        saved=None,
+                    )
+                previous = None
+                continue
             total_frames += info.n_frames
             if (
                 event is not None
@@ -159,6 +186,11 @@ class DataLoader:
                 key = entry if entry not in files else f"{entry}#{len(files)}"
                 files[key] = replace(info)
                 previous = files[key]
+        if unsaved:
+            warnings.warn(
+                f"left out {unsaved} frames whose data was never written to their "
+                "files, as when a detector saves only hits"
+            )
         if skipped:
             warnings.warn(
                 f"skipped {skipped} unreadable file(s); "

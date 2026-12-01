@@ -430,3 +430,30 @@ def test_a_chunk_header_the_device_path_rejects_falls_back_to_h5py(
     np.testing.assert_array_equal(frames, data)
     with pytest.raises(RuntimeError, match="size/block header"):
         list(_compressed._read_batches(files, list(files), 0, 12, True, None))
+
+
+def test_frames_never_written_to_a_chunked_stack_are_left_out(tmp_path):
+    import h5py
+
+    from probixi.io.writer import _StreamWriter
+
+    data = (_frames(10, 8, 6) * 10).astype(np.int32)
+    written = [1, 2, 3, 6, 9]
+    path = tmp_path / "hits.h5"
+    with h5py.File(path, "w") as f:
+        d = f.create_dataset(
+            "entry/data/data", shape=data.shape, dtype=data.dtype, chunks=(1, 8, 6)
+        )
+        for i in written:
+            d[i] = data[i]
+    lst = tmp_path / "hits.lst"
+    lst.write_text(f"{path}\n")
+    with pytest.warns(UserWarning, match="left out 5 frames"):
+        loader = DataLoader(lst)
+    assert len(loader) == 5 and loader.metadata.n_files == 1
+    runs = [(i.event_start, i.n_frames) for i in loader.files.values()]
+    assert runs == [(1, 3), (6, 1), (9, 1)]
+    frames = torch.stack(list(iter_frames(loader)))
+    np.testing.assert_array_equal(frames.numpy(), data[written])
+    writer = _StreamWriter(tmp_path / "out.stream", {"panels": {}}, files=loader.files)
+    assert [writer._locate(k) for k in range(5)] == [(str(path), e) for e in written]
