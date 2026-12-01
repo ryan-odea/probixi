@@ -127,18 +127,18 @@ def refine_cell(
     # LM over rotation and cell; returns (A, hkl, indexed, rmsd, improved) or None
     kernel = select("refine_cell", True)
     if kernel is not None:
-        return kernel.refine_analytic(
-            A,
-            q,
-            hkl,
-            indexed,
+        return kernel.refine_batch(
+            [A],
+            [q],
+            [hkl],
+            [indexed],
             template,
             q_tolerance,
             iters,
             edge_tolerance,
             angle_tolerance_rad,
-            wavelength,
-        )
+            [wavelength],
+        )[0]
     dtype, out_device = A.dtype, A.device
     device = torch.device("cpu")
     wd = torch.float32
@@ -259,6 +259,50 @@ def refine_cell(
         rmsd,
         improved,
     )
+
+
+def refine_cells(
+    A: list[Tensor],
+    q: list[Tensor],
+    hkl: list[Tensor],
+    indexed: list[Tensor],
+    template: CellParams,
+    q_tolerance: float,
+    iters: int = 8,
+    edge_tolerance: float = 0.05,
+    angle_tolerance_rad: float = math.radians(3.0),
+    wavelength: Optional[list[Optional[float]]] = None,
+) -> list[Optional[tuple[Tensor, Tensor, Tensor, float, bool]]]:
+    # refine_cell of each crystal in one batch on the accelerated backend
+    if not A:
+        return []
+    wavelength = wavelength or [None] * len(A)
+    kernel = select("refine_cell", True)
+    if kernel is not None:
+        return kernel.refine_batch(
+            A,
+            q,
+            hkl,
+            indexed,
+            template,
+            q_tolerance,
+            iters,
+            edge_tolerance,
+            angle_tolerance_rad,
+            wavelength,
+        )
+    return [
+        refine_cell(
+            *crystal,
+            template,
+            q_tolerance,
+            iters,
+            edge_tolerance,
+            angle_tolerance_rad,
+            wl,
+        )
+        for *crystal, wl in zip(A, q, hkl, indexed, wavelength)
+    ]
 
 
 def _assign_hkls_padded(

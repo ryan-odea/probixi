@@ -1,153 +1,111 @@
 import math
 
-import numpy as np
 import torch
+from torch.nn.utils.rnn import pad_sequence
 
-from probixi.indexer.lattice import B_to_cell
-from probixi.indexer.refine import CELL_ROUNDS, _assign_hkls, _cell_dofs
-from probixi.io.cell import CellParams
+from probixi.indexer.refine import CELL_ROUNDS, _cell_dofs
 
 
-def _rotation(x, y, z):
-    # Rodrigues R(w) and the left Jacobian Jl(w), with dR/dw_j = [Jl e_j]x R
-    s2 = x * x + y * y + z * z
-    t2 = max(s2, 1e-24)
-    t = math.sqrt(t2)
-    sn = math.sin(t)
-    a = sn / t
-    b = (1.0 - math.cos(t)) / t2
-    c = (t - sn) / (t2 * t)
-    xy, xz, yz = x * y, x * z, y * z
-    xx, yy, zz = x * x, y * y, z * z
-    R = (
-        1.0 - b * (yy + zz),
-        b * xy - a * z,
-        b * xz + a * y,
-        b * xy + a * z,
-        1.0 - b * (xx + zz),
-        b * yz - a * x,
-        b * xz - a * y,
-        b * yz + a * x,
-        1.0 - b * (xx + yy),
+def _skew(v):
+    x, y, z = v.unbind(-1)
+    o = torch.zeros_like(x)
+    return torch.stack([o, -z, y, z, o, -x, -y, x, o], -1).unflatten(-1, (3, 3))
+
+
+def _rotation(w):
+    # Rodrigues rotation of w and the left Jacobian cross matrices of its derivative
+    t2 = w.square().sum(-1).clamp_min(1e-24)
+    t = t2.sqrt()
+    half = torch.sin(0.5 * t)
+    a = torch.sin(t) / t
+    b = 2.0 * half * half / t2
+    c = torch.where(
+        t < 0.3,
+        1.0 / 6.0 - t2 / 120.0 + t2 * t2 / 5040.0,
+        (t - torch.sin(t)) / (t2 * t),
     )
-    J = (
-        1.0 - c * (yy + zz),
-        c * xy - b * z,
-        c * xz + b * y,
-        c * xy + b * z,
-        1.0 - c * (xx + zz),
-        c * yz - b * x,
-        c * xz - b * y,
-        c * yz + b * x,
-        1.0 - c * (xx + yy),
-    )
-    cross = []
-    for j in range(3):
-        v0, v1, v2 = J[j], J[3 + j], J[6 + j]
-        cross += (0.0, -v2, v1, v2, 0.0, -v0, -v1, v0, 0.0)
-    return R, cross
+    K = _skew(w)
+    K2 = K @ K
+    eye = torch.eye(3, dtype=w.dtype, device=w.device)
+    R = eye + a[:, None, None] * K + b[:, None, None] * K2
+    J = eye + b[:, None, None] * K + c[:, None, None] * K2
+    return R, _skew(J.transpose(-1, -2))
 
 
-def _cell_basis(p, cols):
-    # B = M^-T (lower triangular) and G_l = -dM_l^T so that dB_l = B G_l B
-    a, b, c, al, be, ga = p
-    ca, cb, cg = math.cos(al), math.cos(be), math.cos(ga)
-    sa, sb, sg = math.sin(al), math.sin(be), math.sin(ga)
+def _cell_basis(p, T):
+    # Lower triangular B = M^-T and G_l = -dM_l^T so that dB_l = B G_l B
+    a, b, c, al, be, ga = p.unbind(-1)
+    ca, cb, cg = al.cos(), be.cos(), ga.cos()
+    sa, sb, sg = al.sin(), be.sin(), ga.sin()
     qy = (ca - cb * cg) / sg
     cx = c * cb
     cy = c * qy
     cz2 = c * c - cx * cx - cy * cy
     live = cz2 >= 1e-12
-    cz = math.sqrt(cz2) if live else 1e-6
-    B = (
-        1.0 / a,
-        0.0,
-        0.0,
-        -cg / (a * sg),
-        1.0 / (b * sg),
-        0.0,
-        (cg * cy - cx * sg) / (a * sg * cz),
-        -cy / (b * sg * cz),
-        1.0 / cz,
-    )
+    cz = torch.where(live, cz2.clamp_min(1e-12).sqrt(), torch.full_like(cz2, 1e-6))
+    zero, one = torch.zeros_like(a), torch.ones_like(a)
+    B = torch.stack(
+        [
+            1.0 / a,
+            zero,
+            zero,
+            -cg / (a * sg),
+            1.0 / (b * sg),
+            zero,
+            (cg * cy - cx * sg) / (a * sg * cz),
+            -cy / (b * sg * cz),
+            1.0 / cz,
+        ],
+        -1,
+    ).unflatten(-1, (3, 3))
     dcy_al = -c * sa / sg
     dcy_be = c * sb * cg / sg
     dcy_ga = c * (cb - ca * cg) / (sg * sg)
     dcx_be = -c * sb
-    if live:
-        dcz = (
-            (c - cx * cb - cy * qy) / cz,
-            -cy * dcy_al / cz,
-            -(cx * dcx_be + cy * dcy_be) / cz,
-            -cy * dcy_ga / cz,
-        )
-    else:
-        dcz = (0.0, 0.0, 0.0, 0.0)
-    dM = (
-        ((0, 0, 1.0),),
-        ((0, 1, cg), (1, 1, sg)),
-        ((0, 2, cb), (1, 2, qy), (2, 2, dcz[0])),
-        ((1, 2, dcy_al), (2, 2, dcz[1])),
-        ((0, 2, dcx_be), (1, 2, dcy_be), (2, 2, dcz[2])),
-        ((0, 1, -b * sg), (1, 1, b * cg), (1, 2, dcy_ga), (2, 2, dcz[3])),
-    )
-    G = []
-    for ks in cols:
-        g = [0.0] * 9
-        for k in ks:
-            for i, j, v in dM[k]:
-                g[3 * j + i] -= v
-        G += g
-    return B, G
-
-
-def _gram(ext):
-    # ext = [f; J^T] gives Z[0, 0] = f.f, Z[1:, 0] = J^T f, and Z[1:, 1:] = J^T J
-    ext = ext.astype(np.float32)
-    return ext @ ext.T
-
-
-def _evaluator(U0, p0, cols, T, prior_width, hkl, q, khat, s_perp, s_par):
-    # x -> (A, [f; J^T]): residuals A h - q across and along k, then the cell prior
-    n, d = len(hkl), len(cols)
-    W = np.empty((n, 4, 3))
-    W[:, :3] = (np.eye(3) - khat[:, :, None] * khat[:, None, :]) / s_perp
-    W[:, 3] = khat / s_par
-    K = (W[:, :, :, None] * hkl[:, None, None, :]).reshape(4 * n, 9).T.copy()
-    Wq = np.einsum("nrc,nc->nr", W, q).reshape(-1)
-    Tw = T / prior_width[:, None]
-    Jprior = np.zeros((3 + d, 6))
-    Jprior[3:] = Tw.T
-
-    def evaluate(x):
-        R, cross = _rotation(*x[:3])
-        p = list(p0)
-        for j, ks in enumerate(cols):
-            for k in ks:
-                p[k] += x[3 + j]
-        B, G = _cell_basis(p, cols)
-        S = np.array([*R, *cross, *B, *G]).reshape(-1, 3)
-        Bm = S[12:15]
-        A = S[:3] @ (U0 @ Bm)
-        dA = np.concatenate(
+    dcz = (
+        torch.stack(
             [
-                A.reshape(1, 9),
-                (S[3:12] @ A).reshape(3, 9),
-                (A @ (S[15:] @ Bm).reshape(d, 3, 3)).reshape(d, 9),
-            ]
+                c - cx * cb - cy * qy,
+                -cy * dcy_al,
+                -(cx * dcx_be + cy * dcy_be),
+                -cy * dcy_ga,
+            ],
+            -1,
         )
-        ext = np.empty((4 + d, 4 * n + 6))
-        np.matmul(dA, K, out=ext[:, : 4 * n])
-        ext[0, : 4 * n] -= Wq
-        ext[0, 4 * n :] = Tw @ x[3:]
-        ext[1:, 4 * n :] = Jprior
-        return A, ext
+        / cz[:, None]
+    )
+    d0, d1, d2, d3 = torch.where(live[:, None], dcz, 0.0).unbind(-1)
+    dM = torch.stack(
+        [
+            torch.stack([one, zero, zero, zero, zero, zero, zero, zero, zero], -1),
+            torch.stack([zero, cg, zero, zero, sg, zero, zero, zero, zero], -1),
+            torch.stack([zero, zero, cb, zero, zero, qy, zero, zero, d0], -1),
+            torch.stack([zero, zero, zero, zero, zero, dcy_al, zero, zero, d1], -1),
+            torch.stack([zero, zero, dcx_be, zero, zero, dcy_be, zero, zero, d2], -1),
+            torch.stack(
+                [zero, -b * sg, zero, zero, b * cg, dcy_ga, zero, zero, d3], -1
+            ),
+        ],
+        -2,
+    ).unflatten(-1, (3, 3))
+    return B, -torch.einsum("kl,ckij->clji", T, dM)
 
-    return evaluate
+
+def _model(x, U0, p0, T):
+    R, cross = _rotation(x[:, :3])
+    B, G = _cell_basis(p0 + x[:, 3:] @ T.T, T)
+    A = R @ (U0 @ B)
+    D = torch.cat(
+        [
+            (cross @ A[:, None]).flatten(-2),
+            (A[:, None] @ (G @ B[:, None])).flatten(-2),
+        ],
+        1,
+    )
+    return A, D
 
 
-@np.errstate(all="ignore")
-def refine_analytic(
+def refine_batch(
     A,
     q,
     hkl,
@@ -159,137 +117,152 @@ def refine_analytic(
     angle_tolerance_rad=math.radians(3.0),
     wavelength=None,
 ):
-    dtype, out_device = A.dtype, A.device
-    A_d, q_d, hkl_d, indexed = (t.detach().to("cpu") for t in (A, q, hkl, indexed))
-    try:
-        c0 = B_to_cell(A_d)
-    except Exception:
-        return None
     wd = torch.float32
-    A_d, q_d, hkl_d = (t.to(wd) for t in (A_d, q_d, hkl_d))
-    cell0 = CellParams(
-        c0.a,
-        c0.b,
-        c0.c,
-        c0.alpha,
-        c0.beta,
-        c0.gamma,
-        lattice_type=template.lattice_type,
-        unique_axis=template.unique_axis,
-        centering=template.centering,
+    out_dtype, out_device = A[0].dtype, A[0].device
+    # Small batches are launch bound so only CUDA keeps them on the device
+    device = out_device if out_device.type == "cuda" else torch.device("cpu")
+    sizes = torch.tensor([len(t) for t in q], device=device)
+    A0 = torch.stack(list(A)).to(device, wd)
+    qp = pad_sequence(list(q), batch_first=True).to(device, wd)
+    hp = pad_sequence(list(hkl), batch_first=True).to(device, wd)
+    valid = torch.arange(qp.shape[1], device=device) < sizes[:, None]
+    sel = pad_sequence(list(indexed), batch_first=True).to(device) & valid
+    n_c = len(A0)
+
+    M, info = torch.linalg.inv_ex(A0.transpose(-1, -2))
+    edges = torch.linalg.vector_norm(M, dim=-2)
+    av, bv, cv = M.unbind(-1)
+    cosines = torch.stack(
+        [
+            (bv * cv).sum(-1) / (edges[:, 1] * edges[:, 2]),
+            (av * cv).sum(-1) / (edges[:, 0] * edges[:, 2]),
+            (av * bv).sum(-1) / (edges[:, 0] * edges[:, 1]),
+        ],
+        -1,
     )
-    T, p0 = _cell_dofs(cell0, wd, torch.device("cpu"))
-    cols = [[k for k, v in enumerate(col) if v] for col in T.T.tolist()]
-    p0 = p0.tolist()
-    T = T.double().numpy()
-    m = 3 + len(cols)
-    if int(indexed.sum()) * 3 <= m:  # 3 residuals per peak must outnumber parameters
-        return None
-    A64 = A_d.double().numpy()
-    q64 = q_d.double().numpy()
-    try:
-        U0 = A64 @ np.linalg.inv(np.array(_cell_basis(p0, cols)[0]).reshape(3, 3))
-    except (ArithmeticError, ValueError, np.linalg.LinAlgError):
-        return None
-    # Gaussian prior of a third of the acceptance window on each cell parameter
-    prior_width = (
-        np.array(
-            [edge_tolerance * c0.a, edge_tolerance * c0.b, edge_tolerance * c0.c]
-            + [angle_tolerance_rad] * 3
-        )
-        / 3.0
+    p0 = torch.cat([edges, cosines.acos()], -1)
+    T, _ = _cell_dofs(template, wd, device)
+    m = 3 + T.shape[1]
+    B0, _ = _cell_basis(p0, T)
+    B0_inv, info_b = torch.linalg.inv_ex(B0)
+    U0 = A0 @ B0_inv
+    dead = (info != 0) | (info_b != 0) | ~torch.isfinite(p0).all(-1)
+
+    angle = torch.full_like(edges, angle_tolerance_rad)
+    prior_width = torch.cat([edge_tolerance * edges, angle], -1) / 3.0
+    Tw = T / prior_width[:, :, None]
+    prior_H = Tw.transpose(-1, -2) @ Tw
+
+    if wavelength is None or isinstance(wavelength, (int, float)):
+        wavelength = [wavelength] * n_c
+    wl = torch.tensor(
+        [w if w is not None and w > 0 else 0.0 for w in wavelength],
+        dtype=wd,
+        device=device,
     )
-    # khat = scattered-beam direction; no wavelength leaves all residual perpendicular
-    khat = np.zeros_like(q64)
-    has_k = wavelength is not None and wavelength > 0
-    if has_k:
-        k_out = q64 + np.array([0.0, 0.0, 1.0 / wavelength])
-        norm = np.maximum(np.linalg.norm(k_out, axis=-1, keepdims=True), 1e-12)
-        khat = k_out / norm
-
-    def split(Am, hkl_, sel):
-        r = hkl_.double().numpy()[sel] @ Am.T - q64[sel]
-        par = (r * khat[sel]).sum(-1)
-        return r - par[:, None] * khat[sel], par
-
-    perp, par = split(A64, hkl_d, indexed.numpy())
-    s_par = max(math.sqrt(np.square(par).mean()), 1e-9)
-    s_perp = max(
-        math.sqrt(np.square(perp).sum(-1).mean() / (2.0 if has_k else 3.0)), 1e-9
+    has_k = wl > 0
+    beam = torch.zeros_like(A0[:, 0])
+    beam[:, 2] = torch.where(has_k, 1.0 / wl.clamp_min(1e-30), 0.0)
+    k_out = qp + beam[:, None]
+    khat = k_out / torch.linalg.vector_norm(k_out, dim=-1, keepdim=True).clamp_min(
+        1e-12
     )
-    if has_k:
-        s_perp = max(s_perp, s_par / 100.0)
+    khat = torch.where(has_k[:, None, None], khat, 0.0)
 
-    def mean_square(Am, hkl_, sel):
-        perp, par = split(Am, hkl_, sel.numpy())
-        total = np.square(perp).sum() / s_perp**2 + np.square(par).sum() / s_par**2
-        return float(total) / (4 * len(par))
+    def parts(Am, h, s):
+        r = (h @ Am.transpose(-1, -2) - qp) * s[..., None]
+        par = (r * khat).sum(-1)
+        return (r - par[..., None] * khat).square().sum(-1), par.square()
 
-    before = mean_square(A64, hkl_d, indexed)
-    theta = np.zeros(m, dtype=np.float32)
-    A_new = A_d
+    perp2, par2 = parts(A0, hp, sel)
+    n_sel = sel.sum(-1)
+    s_par = (par2.sum(-1) / n_sel).sqrt().clamp_min(1e-9)
+    s_perp = (perp2.sum(-1) / n_sel / torch.where(has_k, 2.0, 3.0)).sqrt()
+    s_perp = s_perp.clamp_min(1e-9)
+    s_perp = torch.where(has_k, torch.maximum(s_perp, s_par / 100.0), s_perp)
+
+    def mean_square(Am, h, s):
+        perp2, par2 = parts(Am, h, s)
+        total = perp2.sum(-1) / s_perp.square() + par2.sum(-1) / s_par.square()
+        return total / (4 * s.sum(-1))
+
+    before = mean_square(A0, hp, sel)
+    eye = torch.eye(3, dtype=wd, device=device)
+    W = torch.cat(
+        [
+            (eye - khat[..., :, None] * khat[..., None, :])
+            / s_perp[:, None, None, None],
+            (khat / s_par[:, None, None])[..., None, :],
+        ],
+        -2,
+    )
+
+    theta = torch.zeros(n_c, m, dtype=wd, device=device)
+    A_cur = A0
     for _ in range(CELL_ROUNDS):
-        if int(indexed.sum()) * 3 <= m:
-            return None
-        sel = indexed.numpy()
-        evaluate = _evaluator(
-            U0,
-            p0,
-            cols,
-            T,
-            prior_width,
-            hkl_d.double().numpy()[sel],
-            q64[sel],
-            khat[sel],
-            s_perp,
-            s_par,
-        )
-        lam = 1e-3
-        try:
-            A_cur, ext = evaluate(theta.tolist())
-        except (ArithmeticError, ValueError):
-            return None
-        Z = _gram(ext)
-        loss = float(Z[0, 0])
+        dead |= n_sel * 3 <= m
+        Ws = W * sel[..., None, None]
+        A_ref, D = _model(theta, U0, p0, T)
+        r = (Ws @ (hp @ A_ref.transpose(-1, -2) - qp)[..., None]).squeeze(-1)
+        u = (Ws.transpose(-1, -2) @ r[..., None]).squeeze(-1)
+        P = torch.einsum("cnk,cnj->ckj", u, hp).flatten(1)
+        Q = torch.einsum(
+            "cnkl,cnj,cni->ckjli", Ws.transpose(-1, -2) @ Ws, hp, hp
+        ).reshape(n_c, 9, 9)
+
+        def energy(A_x, x):
+            # The loss less its part that stays constant within this round
+            delta = (A_x - A_ref).flatten(1)
+            prior = (Tw @ x[:, 3:, None]).squeeze(-1)
+            return (
+                2.0 * (delta * P).sum(-1)
+                + (delta[:, None] @ Q @ delta[..., None]).flatten()
+                + prior.square().sum(-1)
+            )
+
+        A_cur, x = A_ref, theta
+        loss = energy(A_cur, x)
+        lam = torch.full((n_c,), 1e-3, dtype=wd, device=device)
         for _ in range(iters):
-            Hm = Z[1:, 1:].copy()
-            diag = np.einsum("ii->i", Hm)  # writable view of the diagonal
-            diag += lam * diag + np.float32(1e-18)  # Marquardt: damping scales J^T J
-            try:
-                step = np.linalg.solve(Hm, -Z[1:, 0])
-            except Exception:
-                return None
-            cand = theta + step
-            x = cand.tolist()
-            if not all(map(math.isfinite, x)):
-                lam *= 10.0
-                continue
-            try:
-                A_c, ext_c = evaluate(x)
-            except (ArithmeticError, ValueError):
-                lam *= 10.0
-                continue
-            Zc = _gram(ext_c)
-            lc = float(Zc[0, 0])
-            if lc < loss:
-                theta, A_cur, Z, loss, lam = cand, A_c, Zc, lc, lam / 3.0
-            else:
-                lam *= 10.0
-        A32 = A_cur.astype(np.float32)
-        if not np.isfinite(A32).all():
-            return None
-        A_new = torch.from_numpy(A32)
-        hkl_d, indexed = _assign_hkls(A_new, q_d, q_tolerance)
-    n = int(indexed.sum())
-    if n == 0:
-        return None
-    improved = mean_square(A_new.double().numpy(), hkl_d, indexed) <= before
-    sq = (hkl_d @ A_new.transpose(-1, -2) - q_d).square().sum(-1)
-    rmsd = float(torch.sqrt(sq[indexed].mean()))
-    return (
-        A_new.to(dtype=dtype, device=out_device),
-        hkl_d.long().to(out_device),
-        indexed.to(out_device),
-        rmsd,
-        improved,
-    )
+            delta = (A_cur - A_ref).flatten(1)
+            g = (D @ (P + (Q @ delta[..., None]).squeeze(-1))[..., None]).squeeze(-1)
+            prior = (Tw @ x[:, 3:, None]).squeeze(-1)
+            g[:, 3:] += (Tw.transpose(-1, -2) @ prior[..., None]).squeeze(-1)
+            H = D @ Q @ D.transpose(-1, -2)
+            H[:, 3:, 3:] += prior_H
+            H = H + torch.diag_embed(lam[:, None] * H.diagonal(0, -2, -1) + 1e-18)
+            step, info = torch.linalg.solve_ex(H, -g)
+            dead |= info != 0
+            cand = x + step
+            A_c, D_c = _model(cand, U0, p0, T)
+            loss_c = energy(A_c, cand)
+            ok = (loss_c < loss) & torch.isfinite(cand).all(-1)
+            x = torch.where(ok[:, None], cand, x)
+            A_cur = torch.where(ok[:, None, None], A_c, A_cur)
+            D = torch.where(ok[:, None, None], D_c, D)
+            loss = torch.where(ok, loss_c, loss)
+            lam = torch.where(ok, lam / 3.0, lam * 10.0)
+        theta = x
+        dead |= ~torch.isfinite(A_cur).flatten(1).all(-1)
+        A_safe = torch.where(dead[:, None, None], eye, A_cur)
+        hp = torch.round(qp @ torch.linalg.inv_ex(A_safe)[0].transpose(-1, -2))
+        d = hp @ A_safe.transpose(-1, -2) - qp
+        sel = (torch.linalg.vector_norm(d, dim=-1) < q_tolerance) & valid
+        n_sel = sel.sum(-1)
+
+    dead |= n_sel == 0
+    improved = mean_square(A_cur, hp, sel) <= before
+    sq = (hp @ A_cur.transpose(-1, -2) - qp).square().sum(-1)
+    rmsd = ((sq * sel).sum(-1) / n_sel).sqrt()
+    host = torch.stack([rmsd, improved.to(wd), dead.to(wd)]).T.tolist()
+    A_out = A_cur.to(out_device, out_dtype)
+    hkl_out = hp.long().to(out_device)
+    sel = sel.to(out_device)
+    return [
+        (
+            None
+            if gone
+            else (A_out[c], hkl_out[c, :size], sel[c, :size], rmsd_c, bool(better))
+        )
+        for c, ((rmsd_c, better, gone), size) in enumerate(zip(host, map(len, q)))
+    ]

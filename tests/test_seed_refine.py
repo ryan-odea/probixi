@@ -383,7 +383,10 @@ def test_refine_cell_reference_builds_its_jacobian_in_forward_mode(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_kernel_refines_frames_above_128_peaks_like_the_reference():
-    from probixi.indexer.refine import _axis_angle_to_rotation, refine_multiframe_known_B
+    from probixi.indexer.refine import (
+        _axis_angle_to_rotation,
+        refine_multiframe_known_B,
+    )
     from probixi.kernels import Engine, use_engine
 
     pytest.importorskip("triton")
@@ -410,3 +413,45 @@ def test_kernel_refines_frames_above_128_peaks_like_the_reference():
     for r, o in zip(ref, out):
         torch.testing.assert_close(o.A, r.A, rtol=1e-5, atol=1e-7)
         assert torch.equal(o.hkl, r.hkl) and torch.equal(o.n_indexed, r.n_indexed)
+
+
+@pytest.mark.parametrize("wavelength", [None, 1.0])
+@pytest.mark.parametrize("lattice", ["hexagonal", "monoclinic", "triclinic"])
+def test_batched_cell_refinement_matches_each_crystal_refined_alone(
+    lattice, wavelength
+):
+    from probixi.indexer.refine import refine_cells
+    from probixi.kernels import Engine, use_engine
+
+    cell = {
+        "hexagonal": CellParams(62.0, 62.0, 111.0, *map(math.radians, (90, 90, 120))),
+        "monoclinic": _monoclinic(111.9, 172.2, 41.2, 106.2),
+        "triclinic": CellParams(
+            40.1, 52.3, 61.7, *map(math.radians, (84.9, 79.3, 67.8))
+        ),
+    }[lattice]
+    cell.lattice_type = cell.lattice_type or lattice
+    g = torch.Generator().manual_seed(0)
+    crystals = []
+    for n in (40, 150, 500):
+        A = _axis_angle_to_rotation(torch.randn(3, generator=g)) @ cell_to_B(
+            cell, dtype=DT
+        )
+        hkl = torch.randint(-12, 13, (n, 3), generator=g).to(DT)
+        q = hkl @ A.T + 3e-6 * torch.randn(n, 3, generator=g)
+        tilt = _axis_angle_to_rotation(2e-3 * torch.randn(3, generator=g))
+        A0 = tilt @ A @ torch.diag(1 + 4e-3 * torch.randn(3, generator=g))
+        crystals.append((A0, q))
+    tol = 0.25 * float(torch.linalg.vector_norm(crystals[0][0], dim=0).min())
+    args = [(A0, q, *_assign_hkls(A0, q, tol)) for A0, q in crystals]
+    args.append((A0, q[:1], *_assign_hkls(A0, q[:1], tol)))  # underdetermined
+    batch = [list(column) for column in zip(*args)]
+    wavelengths = [wavelength] * len(args)
+    with use_engine(Engine.REFERENCE):
+        alone = refine_cells(*batch, cell, tol, wavelength=wavelengths)
+    together = refine_cells(*batch, cell, tol, wavelength=wavelengths)
+    assert alone[-1] is None and together[-1] is None
+    for r, o in zip(alone[:-1], together[:-1]):
+        torch.testing.assert_close(o[0], r[0], rtol=1e-5, atol=1e-7)
+        assert torch.equal(o[1], r[1].long()) and torch.equal(o[2], r[2])
+        assert o[4] == r[4]

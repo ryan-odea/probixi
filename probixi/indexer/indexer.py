@@ -23,7 +23,7 @@ from .integrate import (
 )
 from .lattice import B_to_cell, cell_to_B
 from .predict import detector_q_max, predict_reflections
-from .refine import RefineResult, refine_cell, refine_multiframe_known_B
+from .refine import RefineResult, refine_cells, refine_multiframe_known_B
 from .rocking import estimate_mosaicity
 from .seed import sphere_seed_candidates
 
@@ -835,10 +835,9 @@ class Indexer:
             weights_per_frame=[s[4] for s in seeded] if has_weights else None,
         )
 
-        out: dict[int, IndexResult] = {}
-        for (idx, n_peaks, q, _, _), rr in zip(seeded, results):
-            built = self._build_indexing_result(
-                rr,
+        frames = [
+            dict(
+                result=rr,
                 frame_index=idx,
                 n_peaks=n_peaks,
                 positions=data[idx][0],
@@ -849,9 +848,10 @@ class Indexer:
                 peak_npix=data[idx][5],
                 peak_nmask=data[idx][6],
             )
-            if built is not None:
-                out[idx] = built
-        return out
+            for (idx, n_peaks, q, _, _), rr in zip(seeded, results)
+        ]
+        built = self._build_indexing_results(frames)
+        return {f["frame_index"]: b for f, b in zip(frames, built) if b is not None}
 
     def _seed_keep_indices(
         self, q: Tensor, intensities: Optional[Tensor]
@@ -912,104 +912,153 @@ class Indexer:
         peak_nmask: Optional[Tensor] = None,
     ) -> Optional[IndexResult]:
         # Pick the best refined candidate whose cell matches the target, or None.
-        if result.A.shape[0] == 0:
-            return None
-        if intensities is None:
-            intensities = torch.zeros(
-                positions.shape[0], dtype=positions.dtype, device=positions.device
-            )
-        if sigmas is None:
-            sigmas = torch.zeros(
-                positions.shape[0], dtype=positions.dtype, device=positions.device
-            )
-        n_indexed = result.n_indexed
-        soft = result.soft_score
-        if self.seed.rank_sigma is not None:
-            q = self.lift(positions, frame_index=frame_index) if q is None else q
-            predicted = torch.einsum("cij,cnj->cni", result.A, result.hkl.to(result.A))
-            soft = torch.exp(
-                -((predicted - q).square().sum(-1)) / (2 * self.seed.rank_sigma**2)
-            ).sum(-1)
-        rmsd = result.rmsd
-        # Ranks by c-weighted inliers; the rmsd term, at most 1e-3, breaks near-ties
-        score = soft - rmsd / (rmsd.max().clamp_min(1e-12) * 1e3)
-        ranking = torch.argsort(score, descending=True).tolist()
-        n_indexed_host = n_indexed.tolist()
-        for cand in ranking:
-            if n_indexed_host[cand] < self.refine.min_indexed:
-                continue
-            A_cand = result.A[cand]
-            hkl_c, indexed_c = result.hkl[cand], result.indexed[cand]
-            n_c, rmsd_c = n_indexed_host[cand], float(rmsd[cand])
-            if self.refine.cell:
-                q = self.lift(positions, frame_index=frame_index) if q is None else q
-                A_cand, hkl_c, indexed_c, n_c, rmsd_c = self._refine_cell(
-                    A_cand, q, hkl_c, indexed_c, n_c, rmsd_c, frame_index
-                )
-            try:
-                cell = B_to_cell(A_cand)
-                B = cell_to_B(cell, device=A_cand.device, dtype=A_cand.dtype)
-                U = A_cand @ torch.linalg.inv(B)
-            except Exception:
-                continue
-            if not self._cell_matches_target(cell):
-                continue
-            return IndexResult(
-                frame_index=frame_index,
-                n_peaks=n_peaks,
-                n_indexed=n_c,
-                rmsd=rmsd_c,
-                A=A_cand,
-                U=U,
-                B=B,
-                cell=cell,
-                indexed_mask=indexed_c,
-                hkl=hkl_c,
-                positions=positions,
-                intensities=intensities,
-                sigmas=sigmas,
-                peak_background_sum=peak_bg,
-                peak_n_pixels=peak_npix,
-                peak_n_masked=peak_nmask,
-                adu_per_photon=self._adu_per_photon(),
-            )
-        return None
+        frame = dict(
+            result=result,
+            frame_index=frame_index,
+            n_peaks=n_peaks,
+            positions=positions,
+            intensities=intensities,
+            sigmas=sigmas,
+            q=q,
+            peak_bg=peak_bg,
+            peak_npix=peak_npix,
+            peak_nmask=peak_nmask,
+        )
+        return self._build_indexing_results([frame])[0]
 
-    def _refine_cell(
-        self,
-        A: Tensor,
-        q: Tensor,
-        hkl: Tensor,
-        indexed: Tensor,
-        n_indexed: int,
-        rmsd: float,
-        frame_index: Optional[int] = None,
-    ) -> tuple[Tensor, Tensor, Tensor, int, float]:
-        # Keeps the Adam solution unless LM improves it and still matches the target
-        out = refine_cell(
-            A,
-            q,
-            hkl,
-            indexed,
+    def _build_indexing_results(
+        self, frames: list[dict]
+    ) -> list[Optional[IndexResult]]:
+        # Each round refines the next candidate of every unresolved frame in one batch
+        ranked, hosts = [], []
+        for f in frames:
+            result = f["result"]
+            if result.A.shape[0] == 0:
+                ranked.append([])
+                hosts.append(None)
+                continue
+            soft = result.soft_score
+            if self.seed.rank_sigma is not None:
+                q = self._frame_q(f)
+                predicted = torch.einsum(
+                    "cij,cnj->cni", result.A, result.hkl.to(result.A)
+                )
+                soft = torch.exp(
+                    -((predicted - q).square().sum(-1)) / (2 * self.seed.rank_sigma**2)
+                ).sum(-1)
+            rmsd = result.rmsd
+            # Rank by c weighted inliers and let the small rmsd term break near ties
+            score = soft - rmsd / (rmsd.max().clamp_min(1e-12) * 1e3)
+            n_host = result.n_indexed.tolist()
+            ranked.append(
+                [
+                    c
+                    for c in torch.argsort(score, descending=True).tolist()
+                    if n_host[c] >= self.refine.min_indexed
+                ]
+            )
+            hosts.append((n_host, rmsd.tolist()))
+        built: list[Optional[IndexResult]] = [None] * len(frames)
+        rank = 0
+        while True:
+            todo = [
+                k
+                for k in range(len(frames))
+                if built[k] is None and rank < len(ranked[k])
+            ]
+            if not todo:
+                return built
+            picks = []
+            for k in todo:
+                result, cand = frames[k]["result"], ranked[k][rank]
+                picks.append(
+                    (
+                        result.A[cand],
+                        result.hkl[cand],
+                        result.indexed[cand],
+                        hosts[k][0][cand],
+                        hosts[k][1][cand],
+                    )
+                )
+            if self.refine.cell:
+                picks = self._refine_cells([frames[k] for k in todo], picks)
+            for k, pick in zip(todo, picks):
+                built[k] = self._accept_candidate(frames[k], *pick)
+            rank += 1
+
+    def _frame_q(self, f: dict) -> Tensor:
+        if f.get("q") is None:
+            f["q"] = self.lift(f["positions"], frame_index=f["frame_index"])
+        return f["q"]
+
+    def _accept_candidate(
+        self, f: dict, A: Tensor, hkl: Tensor, indexed: Tensor, n: int, rmsd: float
+    ) -> Optional[IndexResult]:
+        try:
+            cell = B_to_cell(A)
+            B = cell_to_B(cell, device=A.device, dtype=A.dtype)
+            U = A @ torch.linalg.inv(B)
+        except Exception:
+            return None
+        if not self._cell_matches_target(cell):
+            return None
+        positions = f["positions"]
+        zeros = torch.zeros(
+            positions.shape[0], dtype=positions.dtype, device=positions.device
+        )
+        intensities, sigmas = f.get("intensities"), f.get("sigmas")
+        return IndexResult(
+            frame_index=f["frame_index"],
+            n_peaks=f["n_peaks"],
+            n_indexed=n,
+            rmsd=rmsd,
+            A=A,
+            U=U,
+            B=B,
+            cell=cell,
+            indexed_mask=indexed,
+            hkl=hkl,
+            positions=positions,
+            intensities=zeros if intensities is None else intensities,
+            sigmas=zeros if sigmas is None else sigmas,
+            peak_background_sum=f.get("peak_bg"),
+            peak_n_pixels=f.get("peak_npix"),
+            peak_n_masked=f.get("peak_nmask"),
+            adu_per_photon=self._adu_per_photon(),
+        )
+
+    def _refine_cells(self, frames: list[dict], picks: list[tuple]) -> list[tuple]:
+        # Keeps each Adam solution unless LM improves it and still matches the target
+        outs = refine_cells(
+            [p[0] for p in picks],
+            [self._frame_q(f) for f in frames],
+            [p[1] for p in picks],
+            [p[2] for p in picks],
             self.target_cell,
             self.q_tolerance,
             iters=self.refine.cell_iters,
             edge_tolerance=self.cell_match.edge_tolerance,
             angle_tolerance_rad=self.cell_match.angle_tolerance_rad,
-            wavelength=float(self._geometry_at(frame_index)["wavelength"]),
+            wavelength=[
+                float(self._geometry_at(f["frame_index"])["wavelength"]) for f in frames
+            ],
         )
-        if out is None:
-            return A, hkl, indexed, n_indexed, rmsd
-        A_r, hkl_r, indexed_r, rmsd_r, improved = out
-        n_r = int(indexed_r.sum())
-        if not improved or n_r < self.refine.min_indexed:
-            return A, hkl, indexed, n_indexed, rmsd
-        try:
-            if not self._cell_matches_target(B_to_cell(A_r)):
-                return A, hkl, indexed, n_indexed, rmsd
-        except Exception:
-            return A, hkl, indexed, n_indexed, rmsd
-        return A_r, hkl_r, indexed_r, n_r, rmsd_r
+        kept = []
+        for pick, out in zip(picks, outs):
+            if out is not None:
+                A_r, hkl_r, indexed_r, rmsd_r, improved = out
+                n_r = int(indexed_r.sum())
+                try:
+                    if (
+                        improved
+                        and n_r >= self.refine.min_indexed
+                        and self._cell_matches_target(B_to_cell(A_r))
+                    ):
+                        pick = (A_r, hkl_r, indexed_r, n_r, rmsd_r)
+                except Exception:
+                    pass
+            kept.append(pick)
+        return kept
 
     def _positions_from_frame(self, r: PeakResult) -> tuple[Optional[Tensor], ...]:
         stats = r.kept_stats
