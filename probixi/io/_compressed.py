@@ -1,6 +1,7 @@
 import os
 import queue
 import struct
+import warnings
 import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -111,10 +112,7 @@ class Layout:
             self._zstd(raw)
             return [(0, len(raw), 0, size)], [], (0, byte_shuffle), None
         if fid == 32008 and self.codec is None:
-            # bitshuffle default block: 8192 B target, multiple of 8 elements, >= 128
-            block = (cd[3] if len(cd) > 3 else 0) or max(
-                128, (8192 // self.dtype.itemsize) // 8 * 8
-            )
+            block = (cd[3] if len(cd) > 3 else 0) or _bitshuffle_block(self.dtype)
             if len(raw) != size or block % 8:
                 raise ValueError("invalid uncompressed bitshuffle block")
             return [], [(0, 0, size)], (block * self.dtype.itemsize, 0), None
@@ -122,9 +120,15 @@ class Layout:
             raise ValueError("truncated HDF5 compressed header")
         # Header: big-endian u64 decoded size, u32 block bytes; each block u32 length
         n, block = struct.unpack_from(">QI", raw)
-        if n != size or block == 0:
-            raise ValueError("invalid HDF5 compressed size/block header")
         is_bit = fid == 32008
+        if is_bit and block == 0:
+            # bitshuffle decodes a zero block size as its default block
+            block = _bitshuffle_block(self.dtype) * self.dtype.itemsize
+        if n != size or block == 0:
+            raise ValueError(
+                f"invalid HDF5 compressed size/block header: {n} bytes in blocks "
+                f"of {block} for a {size}-byte frame"
+            )
         if is_bit and block % (8 * self.dtype.itemsize):
             raise ValueError("invalid bitshuffle block size")
         # bitshuffle stores the bytes past the last multiple of 8 elements verbatim
@@ -175,6 +179,11 @@ class Layout:
         # Frame header descriptor bits 0-1: dictionary ID, bit 2: content checksum
         if raw[4] & 7:
             raise Unsupported("Zstd dictionary/checksummed frame")
+
+
+def _bitshuffle_block(dtype):
+    # bitshuffle default block of 8192 bytes in elements rounded to 8 and at least 128
+    return max(128, (8192 // dtype.itemsize) // 8 * 8)
 
 
 def pack(chunks, parsed, decoder):
@@ -534,10 +543,16 @@ def _read_batches(entries, chosen, ranges, strict, decoder_for, ahead=3):
             try:
                 parsed = [layout.blocks(r, mask) for mask, r in raws]
                 return layout, pack(raws, parsed, decoder_for(layout))
-            except Unsupported as exc:
+            except (Unsupported, ValueError) as exc:
                 if strict:
                     raise RuntimeError(str(exc)) from exc
                 selected = [s for _, _, (s, _) in reads]
+                if isinstance(exc, ValueError):
+                    warnings.warn(
+                        f"{selected[0][0].file.filename}: the device decoder cannot "
+                        f"read this chunk ({exc}), so h5py decodes it",
+                        stacklevel=2,
+                    )
                 return None, np.stack(
                     [np.asarray(s[i] if s.ndim == 3 else s[()]) for s, i in selected]
                 )

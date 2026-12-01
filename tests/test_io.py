@@ -405,3 +405,62 @@ def test_event_list_cxi_uses_original_event_axis(tmp_path):
     with h5py.File(tmp_path / "peaks" / (h5_path.stem + ".cxi")) as f:
         assert f["/entry_1/result_1/nPeaks"].shape == (7,)
         assert f["/entry_1/result_1/nPeaks"][:].tolist() == [0, 0, 0, 0, 1, 0, 0]
+
+
+def test_a_zero_bitshuffle_block_size_reads_as_the_default_block(tmp_path):
+    import h5py
+
+    hdf5plugin = pytest.importorskip("hdf5plugin")
+    from probixi.io._compressed import Layout
+
+    data = (_frames(2, 96, 80) * 50).astype(np.int32)
+    path = tmp_path / "zero_block.h5"
+    with h5py.File(path, "w") as f:
+        d = f.create_dataset(
+            "data", data=data, chunks=(1, 96, 80), **hdf5plugin.Bitshuffle(cname="lz4")
+        )
+        mask, raw = d.id.read_direct_chunk((0, 0, 0))
+        zero = raw[:8] + bytes(4) + raw[12:]
+        d.id.write_direct_chunk((1, 0, 0), zero, mask)
+        layout = Layout.read(d)
+        blocks, copies, shuffle, _ = layout.blocks(raw, mask)
+        got = layout.blocks(zero, mask)
+    np.testing.assert_array_equal(got[0], blocks)
+    assert got[1:3] == (copies, shuffle)
+    with h5py.File(path) as f:
+        np.testing.assert_array_equal(f["data"][1], data[0])
+
+
+def test_a_chunk_header_the_device_path_rejects_falls_back_to_h5py(
+    tmp_path, monkeypatch
+):
+    import os
+    from types import SimpleNamespace
+
+    hdf5plugin = pytest.importorskip("hdf5plugin")
+    from probixi.io import _compressed
+
+    data = (_frames(12, 8, 6) * 10).astype(np.int16)
+    lst = _two_file_list(
+        tmp_path, data, chunks=(1, 8, 6), **hdf5plugin.Bitshuffle(cname="lz4")
+    )
+
+    def reject(self, raw, mask):
+        raise ValueError("invalid HDF5 compressed size/block header")
+
+    monkeypatch.setattr(_compressed.Layout, "blocks", reject)
+    if not hasattr(os, "sched_getaffinity"):
+        monkeypatch.setattr(
+            os, "sched_getaffinity", lambda pid: range(os.cpu_count()), raising=False
+        )
+    files = DataLoader(lst).metadata.files
+    with pytest.warns(UserWarning, match="h5py decodes it"):
+        batches = list(
+            _compressed._read_batches(
+                files, list(files), [(0, 12)], False, lambda layout: SimpleNamespace()
+            )
+        )
+    assert all(layout is None for layout, _ in batches)
+    np.testing.assert_array_equal(np.concatenate([b for _, b in batches]), data)
+    with pytest.raises(RuntimeError, match="size/block header"):
+        list(_compressed._read_batches(files, list(files), [(0, 12)], True, None))
