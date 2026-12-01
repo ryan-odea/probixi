@@ -5,7 +5,7 @@ from typing import Optional
 __all__ = ["SCHEMA_VERSION", "TORCHSX_VERSION", "torchsx_mismatch", "version_tuple"]
 
 # Layout version of the DuckDB output
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 # First TorchSX release whose reader understands SCHEMA_VERSION
 TORCHSX_VERSION = "0.3.0"
 

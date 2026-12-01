@@ -187,12 +187,6 @@ def merge_dbs(
             finally:
                 conn.execute(f"DETACH {alias}")
         _db.calibrate_model_variance(conn)
-        conn.execute(  # serials renumbered in frame order across the parts
-            "UPDATE frames SET serial = r.rn FROM ("
-            "  SELECT frame_id, row_number() OVER (ORDER BY frame_index) AS rn"
-            "  FROM frames WHERE serial IS NOT NULL"
-            ") AS r WHERE frames.frame_id = r.frame_id"
-        )
         conn.execute(_db._INDEXES)
         row = conn.execute("SELECT COUNT(*) FROM frames WHERE indexed").fetchone()
         n_indexed = row[0] if row else 0

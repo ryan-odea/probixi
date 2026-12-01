@@ -90,7 +90,7 @@ def test_integrate_rings_returns_empty_for_no_predictions():
     )
     for t in (positions, intensity, sigma, peak, background, *extras):
         assert len(t) == 0
-    assert len(extras) == 5
+    assert len(extras) == 4
 
 
 def test_integrate_rings_recovers_intensity_above_flat_background():
@@ -118,7 +118,7 @@ def test_integrate_rings_takes_one_radius_per_reflection():
         torch.tensor([3.0, 3.5]),
         torch.tensor([6.0, 6.5]),
     )
-    _, intensity, *_, n_total, _ = integrate_rings(
+    _, intensity, _, _, _, n_pix, *_ = integrate_rings(
         torch.tensor([[20.0, 20.0], [44.0, 44.0]]),
         excess,
         var,
@@ -126,7 +126,7 @@ def test_integrate_rings_takes_one_radius_per_reflection():
         radii=radii,
     )
     assert intensity.tolist() == pytest.approx([100.0, 100.0], abs=1e-3)
-    assert n_total.tolist() == [9, 21]
+    assert n_pix.tolist() == [9, 21]
 
 
 def test_disk_overlap_counts_uses_each_disk_radius():

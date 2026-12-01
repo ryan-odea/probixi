@@ -160,22 +160,19 @@ def test_db_frame_row_and_reflection_join(geometry_dict, cell, tmp_path):
 
     conn = duckdb.connect(str(out), read_only=True)
     try:
-        fid, indexed, n_peaks, scale, num_refl = conn.execute(
-            "SELECT frame_id, indexed, n_peaks, scale, num_reflections FROM frames"
+        fid, indexed, n_peaks, scale = conn.execute(
+            "SELECT frame_id, indexed, n_peaks, scale FROM frames"
         ).fetchone()
         assert indexed is True
         assert n_peaks == 4
         assert scale == pytest.approx(0.97)
-        # sigma <= 0 reflection dropped -> only two of the three indexed remain
-        assert num_refl == 2
 
         # the per-lattice statistics live on the crystals row
-        cid, n_indexed, rmsd, crystal_refl = conn.execute(
-            "SELECT crystal_id, n_indexed, rmsd, num_reflections FROM crystals"
+        cid, n_indexed, rmsd = conn.execute(
+            "SELECT crystal_id, n_indexed, rmsd FROM crystals"
         ).fetchone()
         assert n_indexed == 3
         assert rmsd == pytest.approx(0.0042)
-        assert crystal_refl == 2
 
         # recovered cell recorded in Angstroms, matching B_to_cell
         recovered = B_to_cell(result.A)
@@ -190,6 +187,7 @@ def test_db_frame_row_and_reflection_join(geometry_dict, cell, tmp_path):
             "WHERE f.frame_id = ? AND c.crystal_id = ?",
             [fid, cid],
         ).fetchall()
+        # sigma <= 0 reflection dropped -> only two of the three indexed remain
         assert len(rows) == 2
         assert all(sigma > 0.0 for *_, sigma in rows)
     finally:
@@ -233,7 +231,7 @@ def test_db_backfills_unindexed_frames(geometry_dict, cell, tmp_path):
 
         # the non-indexed rows carry their file-event identity but null stats
         rows = conn.execute(
-            "SELECT frame_index, event, num_reflections FROM frames "
+            "SELECT frame_index, event, scale FROM frames "
             "WHERE NOT indexed ORDER BY frame_index"
         ).fetchall()
         assert [(r[0], r[1]) for r in rows] == [(1, 1), (2, 2)]
@@ -243,7 +241,7 @@ def test_db_backfills_unindexed_frames(geometry_dict, cell, tmp_path):
         # a processed image with no lattice reports null stats, like a backfill
         assert (
             conn.execute(
-                "SELECT COUNT(*) FROM frames WHERE NOT indexed AND num_reflections IS NULL"
+                "SELECT COUNT(*) FROM frames WHERE NOT indexed AND scale IS NULL"
             ).fetchone()[0]
             == 2
         )
@@ -298,10 +296,6 @@ def test_merge_dbs_unions_blocks_and_dedups_metadata(geometry_dict, cell, tmp_pa
         ).fetchone()[0]
         assert joined == conn.execute("SELECT COUNT(*) FROM reflections").fetchone()[0]
         assert joined > 0
-        serials = conn.execute(
-            "SELECT list(serial ORDER BY frame_index) FROM frames WHERE serial IS NOT NULL"
-        ).fetchone()[0]
-        assert serials == [1, 2]
     finally:
         conn.close()
 
@@ -479,7 +473,6 @@ def test_db_keeps_flagged_and_unmeasured_reflections(geometry_dict, cell, tmp_pa
     result.predicted_n_pixels = torch.tensor([9.0, 8.0, 0.0])
     result.predicted_bg_model = torch.tensor([22.5, 18.0, 0.0])
     result.predicted_bg_model_var = torch.tensor([0.81, 0.64, 0.0])
-    result.predicted_n_pixels_total = torch.tensor([9, 9, 9])
     result.predicted_n_masked = torch.tensor([0, 1, 9])
     result.predicted_n_overlap = torch.tensor([0, 3, 0])
     result.peak_n_masked = torch.tensor([0.0, 2.0, 0.0, 0.0])
@@ -488,15 +481,14 @@ def test_db_keeps_flagged_and_unmeasured_reflections(geometry_dict, cell, tmp_pa
     conn = duckdb.connect(str(out), read_only=True)
     try:
         rows = conn.execute(
-            "SELECT h, sigma, n_pixels, n_pixels_total, n_masked, n_overlap "
+            "SELECT h, sigma, n_pixels, n_masked, n_overlap "
             "FROM reflections ORDER BY h"
         ).fetchall()
         assert rows == [
-            (0, 28.0, 8, 9, 1, 3),
-            (1, 35.0, 9, 9, 0, 0),
-            (2, 0.0, 0, 9, 9, 0),
+            (0, 28.0, 8, 1, 3),
+            (1, 35.0, 9, 0, 0),
+            (2, 0.0, 0, 9, 0),
         ]
-        assert conn.execute("SELECT num_reflections FROM crystals").fetchone()[0] == 3
         assert conn.execute("SELECT MAX(n_masked) FROM peaks").fetchone()[0] == 2
     finally:
         conn.close()
@@ -843,7 +835,7 @@ def test_schema_version_and_torchsx_version_are_exported():
     from probixi._compat import version_tuple
     from probixi.io import db
 
-    assert probixi.SCHEMA_VERSION == db.SCHEMA_VERSION == 2
+    assert probixi.SCHEMA_VERSION == db.SCHEMA_VERSION == 3
     assert version_tuple(probixi.TORCHSX_VERSION) >= (0, 2, 4)
     assert version_tuple("0.10.3.dev1") == (0, 10, 3)
     assert version_tuple(None) == ()
@@ -882,7 +874,7 @@ def test_offloader_warns_when_the_installed_torchsx_cannot_read_it(
     recwarn.clear()
     with DuckDBOffloader(tmp_path / "rank1.duckdb", geometry_dict, cell=cell, rank=1):
         pass
-    _fake_torchsx(monkeypatch, supported=2)
+    _fake_torchsx(monkeypatch, supported=3)
     with DuckDBOffloader(tmp_path / "new.duckdb", geometry_dict, cell=cell):
         pass
     assert not [w for w in recwarn.list if "TorchSX" in str(w.message)]

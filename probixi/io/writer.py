@@ -55,11 +55,7 @@ def _profile_radius_nm_inv(rmsd_a_inv: float) -> float:
 
 
 def _reflection_flags(result) -> tuple:
-    cols = (
-        result.predicted_n_pixels_total,
-        result.predicted_n_masked,
-        result.predicted_n_overlap,
-    )
+    cols = (result.predicted_n_masked, result.predicted_n_overlap)
     if all(c is None for c in cols):
         return ()
     n = len(result.predicted_hkl)
@@ -412,7 +408,7 @@ class DataOffloader(_StreamWriter):
             flags = _reflection_flags(result)
             if flags:  # disks touching the mask, the edge or another disk stay out
                 refl = [
-                    r for r, m, o in zip(refl, flags[1], flags[2]) if m == 0 and o == 0
+                    r for r, m, o in zip(refl, flags[0], flags[1]) if m == 0 and o == 0
                 ]
         else:
             refl = [

@@ -44,14 +44,10 @@ _FRAME_COLUMNS = (
     "filename",
     "event",
     "indexed",
-    "serial",
     "n_peaks",
     "peak_resolution_nm_inv",
     "scale",
     "scale_sigma",
-    "num_reflections",
-    "adu_per_photon",
-    "event_name",
     "photon_energy_eV",
     "rank",
 )
@@ -67,7 +63,6 @@ _CRYSTAL_COLUMNS = (
     "n_bright",
     "enrich_p",
     "diffraction_limit_nm_inv",
-    "num_reflections",
     "cell_a_A",
     "cell_b_A",
     "cell_c_A",
@@ -102,7 +97,6 @@ _REFLECTION_COLUMNS = (
     "n_pixels",
     "background_model",
     "background_model_var",
-    "n_pixels_total",
     "n_masked",
     "n_overlap",
 )
@@ -116,9 +110,6 @@ _PEAK_COLUMNS = (
     "intensity",
     "resolution_nm_inv",
     "panel",
-    "n_pixels",
-    "photons",
-    "background_photons",
     "n_masked",
 )
 
@@ -205,14 +196,10 @@ CREATE TABLE frames (
     filename                 VARCHAR,
     event                    BIGINT,
     indexed                  BOOLEAN,
-    serial                   BIGINT,
     n_peaks                  INTEGER,
     peak_resolution_nm_inv   DOUBLE,
     scale                    DOUBLE,
     scale_sigma              DOUBLE,
-    num_reflections          INTEGER,
-    adu_per_photon           DOUBLE,
-    event_name               VARCHAR,
     photon_energy_eV         DOUBLE,
     rank                     INTEGER
 );
@@ -229,7 +216,6 @@ CREATE TABLE crystals (
     n_bright                 INTEGER,
     enrich_p                 DOUBLE,
     diffraction_limit_nm_inv DOUBLE,
-    num_reflections          INTEGER,
     cell_a_A                 DOUBLE,
     cell_b_A                 DOUBLE,
     cell_c_A                 DOUBLE,
@@ -264,7 +250,6 @@ CREATE TABLE reflections (
     n_pixels          INTEGER,
     background_model  DOUBLE,
     background_model_var DOUBLE,
-    n_pixels_total    INTEGER,
     n_masked          INTEGER,
     n_overlap         INTEGER
 );
@@ -276,9 +261,6 @@ CREATE TABLE peaks (
     intensity          DOUBLE,
     resolution_nm_inv  DOUBLE,
     panel              VARCHAR,
-    n_pixels           DOUBLE,
-    photons            DOUBLE,
-    background_photons DOUBLE,
     n_masked           INTEGER
 );
 """
@@ -500,7 +482,6 @@ class DuckDBOffloader(_StreamWriter):
         if self._conn is None:
             raise RuntimeError("DuckDBOffloader must be used as a context manager")
         crystals = getattr(result, "crystals", [result])
-        self._serial += 1
         filename, event = self._locate(result.frame_index)
         fid = frame_id(filename, event)
         self._note_wavelength(fid, filename, event)
@@ -510,10 +491,9 @@ class DuckDBOffloader(_StreamWriter):
         for lattice_index, crystal in enumerate(crystals):
             cid = f"{fid}:{lattice_index}"
             refl = self._reflections(crystal)
-            n = refl[0].shape[1]
-            total += n
+            total += refl[0].shape[1]
             refl_chunks.append((cid, fid, *refl))
-            crystal_rows.append(self._crystal_row(crystal, cid, fid, lattice_index, n))
+            crystal_rows.append(self._crystal_row(crystal, cid, fid, lattice_index))
         frame = self._frame_row(
             fid,
             filename,
@@ -521,12 +501,10 @@ class DuckDBOffloader(_StreamWriter):
             result.frame_index,
             result.n_peaks,
             indexed=bool(crystals),
-            num_reflections=total if crystals else None,
             scale=crystals[0].scale if crystals else None,
             scale_sigma=crystals[0].scale_sigma if crystals else None,
-            gain=self._gain(crystals[0] if crystals else None),
         )
-        self._peak_chunks.append((fid, self._gain(result), peaks))
+        self._peak_chunks.append((fid, peaks))
         self._refl_chunks += refl_chunks
         self._crystal_rows += crystal_rows
         self._frame_rows.append(frame)
@@ -549,35 +527,19 @@ class DuckDBOffloader(_StreamWriter):
         """
         if self._conn is None:
             raise RuntimeError("DuckDBOffloader must be used as a context manager")
-        self._serial += 1
         filename, event = self._locate(result.frame_index)
         fid = frame_id(filename, event)
         self._note_wavelength(fid, filename, event)
 
         stats = result.kept_stats
         peaks = _to_array(
-            torch.stack(
-                [
-                    stats.row_centroid,
-                    stats.col_centroid,
-                    stats.intensity_sum,
-                    stats.background_sum,
-                    stats.size.to(stats.intensity_sum.dtype),
-                ]
-            )
+            torch.stack([stats.row_centroid, stats.col_centroid, stats.intensity_sum])
         )
         peaks = np.vstack([peaks, _nan_array(stats.n_masked, peaks.shape[1])])
-        gain = self._gain()
         frame = self._frame_row(
-            fid,
-            filename,
-            event,
-            result.frame_index,
-            peaks.shape[1],
-            indexed=False,
-            gain=gain,
+            fid, filename, event, result.frame_index, peaks.shape[1], indexed=False
         )
-        self._peak_chunks.append((fid, gain, peaks))
+        self._peak_chunks.append((fid, peaks))
         self._n_peak += peaks.shape[1]
         self._frame_rows.append(frame)
         if result.frame_index is not None:
@@ -679,31 +641,17 @@ class DuckDBOffloader(_StreamWriter):
                 ],
             )
 
-    def _gain(self, result=None) -> float:
-        # ADU per photon the frame was processed with, else the geometry's; 1 if unset
-        g = getattr(result, "adu_per_photon", None) if result is not None else None
-        if g is None:
-            g = (self.geometry or {}).get("adu_per_photon")
-        try:
-            g = float(g)
-        except (TypeError, ValueError):
-            return 1.0
-        return g if g > 0.0 else 1.0
-
     def _peaks(self, result: "IndexResult") -> np.ndarray:
-        n = len(result.intensities)
         return np.array(
             [
                 *_to_array(result.positions).reshape(-1, 2).T,
                 _to_array(result.intensities),
-                _to_array(result.peak_background_sum, n),
-                _to_array(result.peak_n_pixels, n),
-                _nan_array(result.peak_n_masked, n),
+                _nan_array(result.peak_n_masked, len(result.intensities)),
             ]
         )
 
     def _reflections(self, result: "IndexResult") -> tuple:
-        # pos (2, N), hkl (3, N), I/sigma/peak/bg (4, N), extras (6, N); NaN unrecorded
+        # pos (2, N), hkl (3, N), I/sigma/peak/bg (4, N), extras (5, N); NaN unrecorded
         if result.predicted_hkl is not None:
             assert (
                 result.predicted_positions is not None
@@ -727,7 +675,7 @@ class DuckDBOffloader(_StreamWriter):
             extras = _reflection_extras(result)
             extras = np.array(extras) if extras else np.full((3, pos.shape[1]), np.nan)
             flags = _reflection_flags(result)
-            flags = np.array(flags) if flags else np.full((3, pos.shape[1]), np.nan)
+            flags = np.array(flags) if flags else np.full((2, pos.shape[1]), np.nan)
             extras = np.vstack([extras, flags])
         else:
             indexed = _to_array(result.indexed_mask, dtype=bool)
@@ -742,7 +690,7 @@ class DuckDBOffloader(_StreamWriter):
                     zero,
                 ]
             )
-            extras = np.full((6, pos.shape[1]), np.nan)
+            extras = np.full((5, pos.shape[1]), np.nan)
         # an integrated disk with no usable pixel (sigma 0) is kept, flagged
         keep = np.isfinite(vals[1])
         if result.predicted_hkl is None:
@@ -758,10 +706,8 @@ class DuckDBOffloader(_StreamWriter):
         n_peaks: int,
         *,
         indexed: bool,
-        num_reflections: Optional[int] = None,
         scale: Optional[float] = None,
         scale_sigma: Optional[float] = None,
-        gain: Optional[float] = None,
     ) -> tuple:
         return (
             fid,
@@ -769,23 +715,17 @@ class DuckDBOffloader(_StreamWriter):
             filename,
             int(event),
             indexed,
-            int(self._serial),
             int(n_peaks),
             None,  # peak_resolution_nm_inv: set from the peaks on flush
             _as_float(scale),
             _as_float(scale_sigma),
-            None if num_reflections is None else int(num_reflections),
-            _as_float(gain),
-            *self._event_meta(filename, event),
+            self._energy(filename, event),
             self.rank,
         )
 
-    def _event_meta(self, filename: str, event: int) -> tuple:
-        names, energies = self._event_names.get(filename), self._energies.get(filename)
-        return (
-            None if names is None else names[event],
-            None if energies is None else _as_float(energies[event]),
-        )
+    def _energy(self, filename: str, event: int) -> Optional[float]:
+        energies = self._energies.get(filename)
+        return None if energies is None else _as_float(energies[event])
 
     def _crystal_row(
         self,
@@ -793,7 +733,6 @@ class DuckDBOffloader(_StreamWriter):
         cid: str,
         fid: str,
         lattice_index: int,
-        num_reflections: int,
     ) -> tuple:
         recovered = B_to_cell(result.A)
         A = result.A.detach().cpu().tolist()
@@ -815,7 +754,6 @@ class DuckDBOffloader(_StreamWriter):
             None if result.n_bright is None else int(result.n_bright),
             _as_float(result.enrich_p),
             drl,
-            int(num_reflections),
             recovered.a,  # B_to_cell returns edges in Å
             recovered.b,
             recovered.c,
@@ -850,7 +788,7 @@ class DuckDBOffloader(_StreamWriter):
                         idx,
                         filename,
                         physical_event,
-                        *self._event_meta(filename, physical_event),
+                        self._energy(filename, physical_event),
                         rank=self.rank,
                     )
                 )
@@ -894,17 +832,14 @@ class DuckDBOffloader(_StreamWriter):
     def _peak_table(self) -> tuple[dict, np.ndarray]:
         if not self._peak_chunks:
             return {}, np.zeros(0)
-        fid, gain, chunks = zip(*self._peak_chunks)
+        fid, chunks = zip(*self._peak_chunks)
         n = [c.shape[1] for c in chunks]
-        row, col, intensity, bg, npix, nmask = np.concatenate(chunks, axis=1)
+        row, col, intensity, nmask = np.concatenate(chunks, axis=1)
         recip = self._recips(fid, n, row, col)
         has = np.array(n) > 0
         starts = (np.cumsum(n) - n)[has]
         recips = np.zeros(len(n))
         recips[has] = np.fmax(0.0, np.fmax.reduceat(recip, starts))
-        gain = np.repeat(gain, n)
-        with np.errstate(all="ignore"):
-            photons, bg_photons = (intensity + bg) / gain, bg / gain
         columns = (
             np.repeat(fid, n),
             col,
@@ -912,9 +847,6 @@ class DuckDBOffloader(_StreamWriter):
             intensity,
             recip,
             self._panels_for(col, row),
-            npix,
-            photons,
-            bg_photons,
             _int_column(nmask),
         )
         return dict(zip(_PEAK_COLUMNS, columns)), recips
@@ -925,14 +857,7 @@ class DuckDBOffloader(_StreamWriter):
         cid, fid, pos, hkl, vals, extras = zip(*self._refl_chunks)
         n = [p.shape[1] for p in pos]
         row, col = np.concatenate(pos, axis=1)
-        (
-            n_pix,
-            bg_model,
-            bg_var,
-            n_total,
-            n_masked,
-            n_overlap,
-        ) = np.concatenate(extras, axis=1)
+        n_pix, bg_model, bg_var, n_masked, n_overlap = np.concatenate(extras, axis=1)
         recorded = ~np.isnan(n_pix)
         columns = (
             np.repeat(cid, n),
@@ -946,7 +871,6 @@ class DuckDBOffloader(_StreamWriter):
             (np.where(recorded, n_pix, 0).astype(np.int64), recorded),
             (bg_model, np.isfinite(bg_model)),
             (bg_var, np.isfinite(bg_var)),
-            _int_column(n_total),
             _int_column(n_masked),
             _int_column(n_overlap),
         )
@@ -1051,11 +975,10 @@ def _as_float(value) -> Optional[float]:
 
 
 def _unindexed_frame_row(
-    fid: str, idx: int, fname: str, event: int, name=None, energy=None, rank=0
+    fid: str, idx: int, fname: str, event: int, energy=None, rank=0
 ) -> tuple:
     row: list = [None] * len(_FRAME_COLUMNS)
     row[:5] = (fid, int(idx), fname, int(event), False)
-    row[_FRAME_COLUMNS.index("event_name")] = name
     row[_FRAME_COLUMNS.index("photon_energy_eV")] = energy
     row[_FRAME_COLUMNS.index("rank")] = int(rank)
     return tuple(row)

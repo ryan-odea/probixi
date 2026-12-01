@@ -369,7 +369,7 @@ def integrate_rings(
     positions = pred_positions
     if not len(positions):
         empty = excess.new_empty(0)
-        return (positions, empty, empty) + (empty,) * 7
+        return (positions, empty, empty) + (empty,) * 6
     # Disk minus annulus on the raw frame; see docs/overview/indexing.md, Integration
     raw = excess + mean
     # each radius is a scalar or one value per centre
@@ -442,8 +442,7 @@ def integrate_rings(
         bg_model_var = model_var_sum * n / float(n_bg)
     else:
         bg_model_var = torch.zeros_like(model_var_sum)
-    # nominal disk size and the pixels it lost to the mask or the frame edge
-    n_total = disk.sum(1)
+    # pixels of the nominal disk lost to the mask or the frame edge
     n_masked = (disk & ~ok).sum(1)
     return (
         positions,
@@ -454,7 +453,6 @@ def integrate_rings(
         n,
         bg_model,
         bg_model_var,
-        n_total,
         n_masked,
     )
 

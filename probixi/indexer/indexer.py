@@ -129,23 +129,17 @@ class IndexResult:
     predicted_bg_model_var : Tensor, optional
         (M,) variance of that sum (ADU^2) from the local-background annulus;
         zero when no local annulus is used.
-    predicted_n_pixels_total : Tensor, optional
-        (M,) pixels in each nominal signal disk, masked or not.
     predicted_n_masked : Tensor, optional
-        (M,) of those, the pixels lost to the detector mask or the frame edge.
+        (M,) pixels of each nominal signal disk lost to the detector mask or the
+        frame edge.
     predicted_n_overlap : Tensor, optional
-        (M,) of those, the pixels also inside another predicted disk on the
-        same panel, over every lattice on the frame. The stream writer skips a
-        reflection with either count above zero; the database keeps it.
-    peak_background_sum : Tensor, optional
-        (N,) noise-model background (ADU) summed over each detected peak's blob.
-    peak_n_pixels : Tensor, optional
-        (N,) pixel count of each detected peak's blob.
+        (M,) pixels of each nominal signal disk also inside another predicted
+        disk on the same panel, over every lattice on the frame. The stream
+        writer skips a reflection with either count above zero; the database
+        keeps it.
     peak_n_masked : Tensor, optional
         (N,) pixels of each detected peak's blob that border the mask or the
         frame edge; the stream's peak list skips a peak with any.
-    adu_per_photon : float, optional
-        Gain (ADU per photon) the frame was processed with.
     diffraction_limit : float, optional
         Per-crystal resolution limit (nm^-1), the more generous of the
         second-highest-resolution indexed peak and ``falloff_limit``. Written as
@@ -197,13 +191,9 @@ class IndexResult:
     predicted_n_pixels: Optional[Tensor] = None
     predicted_bg_model: Optional[Tensor] = None
     predicted_bg_model_var: Optional[Tensor] = None
-    predicted_n_pixels_total: Optional[Tensor] = None
     predicted_n_masked: Optional[Tensor] = None
     predicted_n_overlap: Optional[Tensor] = None
-    peak_background_sum: Optional[Tensor] = None
-    peak_n_pixels: Optional[Tensor] = None
     peak_n_masked: Optional[Tensor] = None
-    adu_per_photon: Optional[float] = None
     diffraction_limit: Optional[float] = None
     falloff_limit: Optional[float] = None
     enrichment: Optional[float] = None
@@ -233,21 +223,15 @@ class FrameIndexResult:
         Accepted lattices in search order.
     positions, intensities : Tensor
         Detected peaks supplied to the first lattice search.
-    peak_background_sum, peak_n_pixels, peak_n_masked : Tensor, optional
-        Per-peak background sum (ADU), pixel count, and count of pixels
-        bordering the mask, aligned with ``positions``.
-    adu_per_photon : float, optional
-        Gain (ADU per photon) the frame was processed with.
+    peak_n_masked : Tensor, optional
+        Per-peak count of pixels bordering the mask, aligned with ``positions``.
     """
 
     frame_index: int
     crystals: list[IndexResult]
     positions: Tensor
     intensities: Tensor
-    peak_background_sum: Optional[Tensor] = None
-    peak_n_pixels: Optional[Tensor] = None
     peak_n_masked: Optional[Tensor] = None
-    adu_per_photon: Optional[float] = None
 
     @property
     def n_peaks(self) -> int:
@@ -755,8 +739,6 @@ class Indexer:
         intensities_by_frame: Optional[dict[int, Tensor]] = None,
         sigmas_by_frame: Optional[dict[int, Tensor]] = None,
         weights_by_frame: Optional[dict[int, Tensor]] = None,
-        peak_bg_by_frame: Optional[dict[int, Tensor]] = None,
-        peak_npix_by_frame: Optional[dict[int, Tensor]] = None,
         peak_nmask_by_frame: Optional[dict[int, Tensor]] = None,
     ) -> dict[int, IndexResult]:
         """Index one lattice per frame, refining every frame in one batch.
@@ -774,10 +756,9 @@ class Indexer:
             ``positions_by_frame``; zeros when omitted.
         weights_by_frame : dict of int -> Tensor, optional
             Per-peak detection posteriors, which weight seeding and refinement.
-        peak_bg_by_frame, peak_npix_by_frame, peak_nmask_by_frame : dict, optional
-            Per-frame tensors of each peak's background sum (ADU), pixel count,
-            and mask-bordering pixel count, carried onto the result for the
-            writers.
+        peak_nmask_by_frame : dict of int -> Tensor, optional
+            Per-frame count of each peak's pixels bordering the mask, carried
+            onto the result for the writers.
 
         Returns
         -------
@@ -793,8 +774,6 @@ class Indexer:
                 (intensities_by_frame or {}).get(i),
                 (sigmas_by_frame or {}).get(i),
                 (weights_by_frame or {}).get(i),
-                (peak_bg_by_frame or {}).get(i),
-                (peak_npix_by_frame or {}).get(i),
                 (peak_nmask_by_frame or {}).get(i),
             )
             for i, p in positions_by_frame.items()
@@ -844,9 +823,7 @@ class Indexer:
                 q=q,
                 intensities=data[idx][1],
                 sigmas=data[idx][2],
-                peak_bg=data[idx][4],
-                peak_npix=data[idx][5],
-                peak_nmask=data[idx][6],
+                peak_nmask=data[idx][4],
             )
             for (idx, n_peaks, q, _, _), rr in zip(seeded, results)
         ]
@@ -907,8 +884,6 @@ class Indexer:
         intensities: Optional[Tensor] = None,
         sigmas: Optional[Tensor] = None,
         q: Optional[Tensor] = None,
-        peak_bg: Optional[Tensor] = None,
-        peak_npix: Optional[Tensor] = None,
         peak_nmask: Optional[Tensor] = None,
     ) -> Optional[IndexResult]:
         # Pick the best refined candidate whose cell matches the target, or None.
@@ -920,8 +895,6 @@ class Indexer:
             intensities=intensities,
             sigmas=sigmas,
             q=q,
-            peak_bg=peak_bg,
-            peak_npix=peak_npix,
             peak_nmask=peak_nmask,
         )
         return self._build_indexing_results([frame])[0]
@@ -1021,10 +994,7 @@ class Indexer:
             positions=positions,
             intensities=zeros if intensities is None else intensities,
             sigmas=zeros if sigmas is None else sigmas,
-            peak_background_sum=f.get("peak_bg"),
-            peak_n_pixels=f.get("peak_npix"),
             peak_n_masked=f.get("peak_nmask"),
-            adu_per_photon=self._adu_per_photon(),
         )
 
     def _refine_cells(self, frames: list[dict], picks: list[tuple]) -> list[tuple]:
@@ -1068,14 +1038,10 @@ class Indexer:
         intensities = stats.intensity_sum.to(device=self.device, dtype=self.dtype)
         sigmas = stats.intensity_sigma.to(device=self.device, dtype=self.dtype)
         weights = stats.posterior_mean.to(device=self.device, dtype=self.dtype)
-        bg_sum = stats.background_sum.to(device=self.device, dtype=self.dtype)
-        n_pix = stats.size.to(device=self.device, dtype=self.dtype)
         n_mask = stats.n_masked
         if n_mask is not None:
             n_mask = n_mask.to(device=self.device, dtype=self.dtype)
-        return self._cap_peak_data(
-            positions, intensities, sigmas, weights, bg_sum, n_pix, n_mask
-        )
+        return self._cap_peak_data(positions, intensities, sigmas, weights, n_mask)
 
     def _cap_peak_data(
         self,
@@ -1083,20 +1049,10 @@ class Indexer:
         intensities: Optional[Tensor],
         sigmas: Optional[Tensor],
         weights: Optional[Tensor],
-        peak_bg: Optional[Tensor] = None,
-        peak_npix: Optional[Tensor] = None,
         peak_nmask: Optional[Tensor] = None,
     ) -> tuple[Optional[Tensor], ...]:
         # Keeps the max_index_peaks brightest peaks in each array aligned with positions
-        values = (
-            positions,
-            intensities,
-            sigmas,
-            weights,
-            peak_bg,
-            peak_npix,
-            peak_nmask,
-        )
+        values = (positions, intensities, sigmas, weights, peak_nmask)
         cap = self.seed.max_index_peaks
         if cap is None or len(positions) <= cap:
             return values
@@ -1114,8 +1070,6 @@ class Indexer:
         intensities_by_frame: dict[int, Tensor],
         sigmas_by_frame: dict[int, Tensor],
         weights_by_frame: dict[int, Tensor],
-        peak_bg_by_frame: Optional[dict[int, Tensor]] = None,
-        peak_npix_by_frame: Optional[dict[int, Tensor]] = None,
         peak_nmask_by_frame: Optional[dict[int, Tensor]] = None,
         maps_by_frame: Optional[dict[int, tuple]] = None,
         bright_threshold: float = 5.0,
@@ -1134,9 +1088,9 @@ class Indexer:
         intensities_by_frame, sigmas_by_frame, weights_by_frame : dict of int -> Tensor
             Peak intensities, sigmas, and detection posteriors aligned with
             ``positions_by_frame``.
-        peak_bg_by_frame, peak_npix_by_frame, peak_nmask_by_frame : dict, optional
-            Per-frame per-peak photometry as for :meth:`index_frames`, removed
-            with the peaks so each lattice keeps its own.
+        peak_nmask_by_frame : dict of int -> Tensor, optional
+            As for :meth:`index_frames`, removed with the peaks so each lattice
+            keeps its own.
         maps_by_frame : dict of int -> tuple, optional
             Per-frame ``(excess, var, mask, mean)`` maps. With ``enrich_alpha``,
             each lattice is integrated and gated as it is found; a rejected
@@ -1155,8 +1109,6 @@ class Indexer:
                 intensities_by_frame[i],
                 sigmas_by_frame[i],
                 weights_by_frame[i],
-                (peak_bg_by_frame or {}).get(i),
-                (peak_npix_by_frame or {}).get(i),
                 (peak_nmask_by_frame or {}).get(i),
             )
             for i, p in positions_by_frame.items()
@@ -1170,9 +1122,7 @@ class Indexer:
                 intensities_by_frame={i: v[1] for i, v in remaining.items()},
                 sigmas_by_frame={i: v[2] for i, v in remaining.items()},
                 weights_by_frame={i: v[3] for i, v in remaining.items()},
-                peak_bg_by_frame={i: v[4] for i, v in remaining.items()},
-                peak_npix_by_frame={i: v[5] for i, v in remaining.items()},
-                peak_nmask_by_frame={i: v[6] for i, v in remaining.items()},
+                peak_nmask_by_frame={i: v[4] for i, v in remaining.items()},
             )
             next_remaining = {}
             for i, result in results.items():
@@ -1271,8 +1221,6 @@ class Indexer:
                 intensities_by_frame={b["idx"]: b["I"] for b in hits},
                 sigmas_by_frame={b["idx"]: b["sig"] for b in hits},
                 weights_by_frame={b["idx"]: b["w"] for b in hits},
-                peak_bg_by_frame={b["idx"]: b["peak_bg"] for b in hits},
-                peak_npix_by_frame={b["idx"]: b["peak_npix"] for b in hits},
                 peak_nmask_by_frame={b["idx"]: b["peak_nmask"] for b in hits},
                 maps_by_frame={
                     b["idx"]: (b["excess"], b["var"], b["mask"], b["mean"])
@@ -1309,10 +1257,7 @@ class Indexer:
                     crystals,
                     b["pos"],
                     b["I"],
-                    peak_background_sum=b["peak_bg"],
-                    peak_n_pixels=b["peak_npix"],
                     peak_n_masked=b["peak_nmask"],
-                    adu_per_photon=self._adu_per_photon(),
                 )
 
         def _gen() -> Iterator[FrameIndexResult]:
@@ -1325,8 +1270,6 @@ class Indexer:
                     intensities,
                     sigmas,
                     weights,
-                    peak_bg,
-                    peak_npix,
                     peak_nmask,
                 ) = self._positions_from_frame(r)
                 buf.append(
@@ -1336,8 +1279,6 @@ class Indexer:
                         I=intensities,
                         sig=sigmas,
                         w=weights,
-                        peak_bg=peak_bg,
-                        peak_npix=peak_npix,
                         peak_nmask=peak_nmask,
                         excess=r.scores.get("excess") if r.scores else None,
                         var=r.var,
@@ -1532,7 +1473,6 @@ class Indexer:
                 "n_pixels",
                 "bg_model",
                 "bg_model_var",
-                "n_pixels_total",
                 "n_masked",
                 "n_overlap",
             ):
@@ -1548,7 +1488,6 @@ class Indexer:
             n_pix,
             bg_model,
             bg_var,
-            n_total,
             n_masked,
         ) = integrate_rings(
             positions,
@@ -1632,7 +1571,6 @@ class Indexer:
         result.predicted_n_pixels = n_pix[keep]
         result.predicted_bg_model = bg_model[keep]
         result.predicted_bg_model_var = bg_var[keep]
-        result.predicted_n_pixels_total = n_total[keep]
         result.predicted_n_masked = n_masked[keep]
         result._integration_positions = positions
         result._integration_radius = torch.as_tensor(

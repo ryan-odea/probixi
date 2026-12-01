@@ -302,8 +302,8 @@ def test_per_event_data_path_reads_groups_and_named_events(tmp_path, geometry_di
     with DuckDBOffloader(tmp_path / "x.duckdb", geometry_dict, files=loader.files):
         pass
     assert duckdb.connect(str(tmp_path / "x.duckdb")).execute(
-        "SELECT event, event_name, photon_energy_eV FROM frames ORDER BY frame_index"
-    ).fetchall() == [(2, "tag-100", 9.02e3), (0, "tag-9", 9.01e3), (1, "tag-10", 9e3)]
+        "SELECT event, photon_energy_eV FROM frames ORDER BY frame_index"
+    ).fetchall() == [(2, 9.02e3), (0, 9.01e3), (1, 9e3)]
     probe = SimpleNamespace(metadata=loader.metadata)
     assert Probixi._resolve_frame_index(probe, f"{h5_path} tag-9//") == 1
     assert Probixi._resolve_frame_index(probe, f"{h5_path}//2") == 0

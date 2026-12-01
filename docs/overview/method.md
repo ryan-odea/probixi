@@ -426,9 +426,9 @@ Per frame: the peak list (fs, ss, $10|\mathbf q|$ in nm$^{-1}$, $I_B$), `hit = [
 | `background` | $B_i$ | ADU/px |
 | `fs ss panel` | predicted position and panel | px |
 
-A disk touching the mask, the frame edge or another predicted disk is not written; it stays in the database with `n_pixels_total`, `n_masked` and `n_overlap`.
+A disk touching the mask, the frame edge or another predicted disk is not written; it stays in the database with `n_masked` and `n_overlap`.
 
-The stream carries nothing CrystFEL does not read. The DuckDB output holds the recipe the run actually used in `integration` ($r_{\text{sig}}, r_{\text{in}}, r_{\text{out}}$; $g$, the measured gain when the flux model is on, else the geometry's; $n_{\text{bg}}$; the aperture rule), the per-crystal diagnostics (`rmsd`, `mosaicity_deg`, `enrichment`, `enrich_p` on `crystals`, `scale` $= s \pm \sigma_s$ of §2.8 on `frames`), and per reflection `n_pixels` $= n_i$, `background_model` $= \sum_{\mathcal U_i}\mu_{\text{eff}}$ (ADU) and `background_model_var` $= \tfrac{n_i}{n_{\text{bg}}}\sum_{\mathcal U_i}V_p$ (ADU$^2$); `peaks` carries `photons` $= (I_B + \text{bg})/g$ and `background_photons` $= \text{bg}/g$ for every searched peak.
+The stream carries nothing CrystFEL does not read. The DuckDB output holds the recipe the run actually used in `integration` ($r_{\text{sig}}, r_{\text{in}}, r_{\text{out}}$; $g$, the measured gain when the flux model is on, else the geometry's; $n_{\text{bg}}$; the aperture rule), the per-crystal diagnostics (`rmsd`, `mosaicity_deg`, `enrichment`, `enrich_p` on `crystals`, `scale` $= s \pm \sigma_s$ of §2.8 on `frames`), and per reflection `n_pixels` $= n_i$, `background_model` $= \sum_{\mathcal U_i}\mu_{\text{eff}}$ (ADU) and `background_model_var` $= \tfrac{n_i}{n_{\text{bg}}}\sum_{\mathcal U_i}V_p$ (ADU$^2$).
 
 ## 9. Inputs to Poisson merging
 

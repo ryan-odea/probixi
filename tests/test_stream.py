@@ -456,7 +456,6 @@ def test_masked_and_overlapping_spots_stay_out_of_the_stream(
 ):
     out = tmp_path / "indexed.stream"
     result = _with_prediction(_make_index_result(cell))
-    result.predicted_n_pixels_total = torch.tensor([9, 9])
     result.predicted_n_masked = torch.tensor([0, 2])
     result.predicted_n_overlap = torch.tensor([0, 0])
     result.peak_n_masked = torch.tensor([1.0, 0.0, 0.0, 0.0])
