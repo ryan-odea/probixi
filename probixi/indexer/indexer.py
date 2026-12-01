@@ -606,7 +606,7 @@ class FrameIndexStream(IndexStream["FrameIndexResult"]):
 
 def _same_lattice(A: Tensor, B: Tensor) -> bool:
     # same points in any setting: B ~ A @ T with T integral and unimodular
-    A, B = A.double(), B.double()
+    A, B = A.detach().float().cpu(), B.detach().float().cpu()
     T = torch.linalg.solve(A, B).round()
     if round(abs(float(torch.linalg.det(T)))) != 1:
         return False
