@@ -457,3 +457,28 @@ def test_frames_never_written_to_a_chunked_stack_are_left_out(tmp_path):
     np.testing.assert_array_equal(frames.numpy(), data[written])
     writer = _StreamWriter(tmp_path / "out.stream", {"panels": {}}, files=loader.files)
     assert [writer._locate(k) for k in range(5)] == [(str(path), e) for e in written]
+
+
+def test_frames_written_as_compressed_zeros_are_left_out(tmp_path):
+    import h5py
+
+    data = (_frames(6, 64, 64) * 10).astype(np.int32)
+    path = tmp_path / "blank.h5"
+    with h5py.File(path, "w") as f:
+        d = f.create_dataset(
+            "entry/data/data",
+            shape=data.shape,
+            dtype=data.dtype,
+            chunks=(1, 64, 64),
+            compression="gzip",
+        )
+        for i in [0, 1, 3, 4]:
+            d[i] = data[i] if i in (1, 4) else 0
+    lst = tmp_path / "blank.lst"
+    lst.write_text(f"{path}\n")
+    with pytest.warns(UserWarning, match="left out 4 frames"):
+        loader = DataLoader(lst)
+    runs = [(i.event_start, i.n_frames) for i in loader.files.values()]
+    assert runs == [(1, 1), (4, 1)]
+    frames = torch.stack(list(iter_frames(loader)))
+    np.testing.assert_array_equal(frames.numpy(), data[[1, 4]])

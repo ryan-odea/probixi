@@ -188,8 +188,8 @@ class DataLoader:
                 previous = files[key]
         if unsaved:
             warnings.warn(
-                f"left out {unsaved} frames whose data was never written to their "
-                "files, as when a detector saves only hits"
+                f"left out {unsaved} frames that hold no data, never written to "
+                "their files or written as zeros, as when a detector keeps only hits"
             )
         if skipped:
             warnings.warn(

@@ -43,10 +43,10 @@ class H5Info:
     photon_energy_eV : list[float], optional
         Per-event photon energies in eV from a ``photon_energy = /%/...`` path.
     saved : list[int], optional
-        Events whose chunks were written, when some of a chunked stack never
-        was, as when a detector saves only hits. Reading an unwritten event
-        returns the fill value. ``None`` when every event was written or the
-        storage cannot tell.
+        Events that hold data, when some of a chunked stack were never written
+        or were written as compressed frames of zeros, as when a detector keeps
+        only hits. ``None`` when every event holds data or the storage cannot
+        tell.
     """
 
     filename: str
@@ -141,18 +141,35 @@ def scan_cbf(path: PathLike) -> CbfInfo:
 
 
 def _saved_events(d: h5py.Dataset) -> Optional[list[int]]:
-    # Events with a written chunk or None when all were or the chunking cannot tell
+    # Events that hold data or None when all do or the chunking cannot tell
     if d.is_virtual or d.chunks is None or d.ndim != 3 or d.chunks[0] != 1:
         return None
     per_event = 1
     for size, chunk in zip(d.shape[1:], d.chunks[1:]):
         per_event *= -(-size // chunk)
-    n = d.id.get_num_chunks()
-    if n == d.shape[0] * per_event:
+    chunks: list = []
+    d.id.chunk_iter(chunks.append)
+    blank = _blank_events(d, chunks) if per_event == 1 else set()
+    if len(chunks) == d.shape[0] * per_event and not blank:
         return None
-    if per_event == 1:
-        return sorted(d.id.get_chunk_info(i).chunk_offset[0] for i in range(n))
-    return sorted({d.id.get_chunk_info(i).chunk_offset[0] for i in range(n)})
+    return sorted({c.chunk_offset[0] for c in chunks} - blank)
+
+
+def _blank_events(d: h5py.Dataset, chunks: list) -> set[int]:
+    # Events stored as compressed frames of zeros as when a detector blanks misses
+    if not chunks:
+        return set()
+    small = min(chunks, key=lambda c: c.size)
+    if small.size * 16 > d.dtype.itemsize * d.shape[1] * d.shape[2]:
+        return set()
+    if d[small.chunk_offset[0]].any():
+        return set()
+    ref = d.id.read_direct_chunk(small.chunk_offset)
+    return {
+        c.chunk_offset[0]
+        for c in chunks
+        if c.size == small.size and d.id.read_direct_chunk(c.chunk_offset) == ref
+    }
 
 
 def scan_h5(path: PathLike, geometry: Optional[Geometry] = None) -> H5Info:
