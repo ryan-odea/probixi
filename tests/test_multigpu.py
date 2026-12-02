@@ -274,6 +274,48 @@ def test_run_block_covers_disjoint_ranges_and_merges(tmp_path):
     assert serials == list(range(1, len(serials) + 1))  # unique + monotonic
 
 
+def test_a_rank_loaded_from_the_shared_calibration_matches_one_that_calibrates(
+    tmp_path,
+):
+    import dataclasses
+
+    import duckdb
+    import torch
+
+    from probixi.tools.multigpu import _calibrated
+
+    lst_path, geom_path = _synthetic_noise_run(tmp_path)
+    cfg = BlockConfig(
+        list_file=str(lst_path),
+        geometry_file=str(geom_path),
+        cell_file=str(CELL_FIXTURE),
+        start=0,
+        stop=8,
+        seed_frames=4,
+        batch_size=4,
+        threads=2,
+        quiet=True,
+        db=True,
+    )
+    shared = tmp_path / "calibration.pt"
+    torch.save(_calibrated(torch.device("cpu"), cfg), shared)
+    own, loaded = tmp_path / "own.duckdb", tmp_path / "loaded.duckdb"
+    run_block(1, 2, "cpu", cfg, own)
+    run_block(
+        1, 2, "cpu", dataclasses.replace(cfg, calibration_file=str(shared)), loaded
+    )
+
+    def frames(path):
+        with duckdb.connect(str(path), read_only=True) as c:
+            return c.execute(
+                "SELECT frame_index, n_peaks, peak_resolution_nm_inv FROM frames "
+                "ORDER BY frame_index"
+            ).fetchall()
+
+    assert len(frames(own)) == 4
+    assert frames(loaded) == frames(own)
+
+
 def test_usable_cpus_follows_the_affinity_mask(monkeypatch):
     import os
 

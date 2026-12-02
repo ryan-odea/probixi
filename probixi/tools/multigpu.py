@@ -200,8 +200,11 @@ class BlockConfig:
     """Settings for one rank's block of a data-parallel run.
 
     ``start`` and ``stop`` span the whole run, and each rank indexes a
-    contiguous, balanced block of it. ``calibration_seed`` seeds calibration on
-    every rank, so all ranks calibrate identically. ``threads`` caps the CPU
+    contiguous, balanced block of it. ``calibration_file``, when set, holds a
+    calibrated :class:`Probixi` saved with :func:`torch.save`, which every rank
+    loads onto its device in place of calibrating. Otherwise
+    ``calibration_seed`` seeds calibration on every rank, so all ranks
+    calibrate identically. ``threads`` caps the CPU
     threads of each worker. ``db`` writes DuckDB parts instead of ``.stream``
     parts. The other fields take their meaning from :func:`run_data_parallel`.
     """
@@ -237,6 +240,7 @@ class BlockConfig:
     threads: Optional[int] = None
     quiet: bool = False
     db: bool = False
+    calibration_file: Optional[str] = None
 
 
 def _part_path(output: PathLike, rank: int) -> Path:
@@ -264,20 +268,7 @@ def cap_torch_threads(limit: Optional[int] = None) -> int:
     return n
 
 
-def run_block(
-    rank: int,
-    world_size: int,
-    device: Union[str, torch.device],
-    cfg: BlockConfig,
-    part_path: PathLike,
-) -> dict:
-    # cap threads before any torch work, or co-resident workers oversubscribe the CPU
-    if cfg.threads is not None and cfg.threads > 0:
-        torch.set_num_threads(cfg.threads)
-    dev = torch.device(device)
-    if dev.type == "cuda":
-        torch.cuda.set_device(dev)
-
+def _calibrated(dev: torch.device, cfg: BlockConfig) -> Probixi:
     p = Probixi(
         list_file=cfg.list_file,
         geometry_file=cfg.geometry_file,
@@ -305,6 +296,27 @@ def run_block(
     with torch.random.fork_rng(devices=[dev.index or 0] if dev.type == "cuda" else []):
         torch.manual_seed(cfg.calibration_seed)
         p.calibrate(n_seed=cfg.seed_frames, target_noise_peaks=cfg.target_noise_peaks)
+    return p
+
+
+def run_block(
+    rank: int,
+    world_size: int,
+    device: Union[str, torch.device],
+    cfg: BlockConfig,
+    part_path: PathLike,
+) -> dict:
+    # cap threads before any torch work, or co-resident workers oversubscribe the CPU
+    if cfg.threads is not None and cfg.threads > 0:
+        torch.set_num_threads(cfg.threads)
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        torch.cuda.set_device(dev)
+    if cfg.calibration_file is None:
+        p = _calibrated(dev, cfg)
+    else:
+        p = torch.load(cfg.calibration_file, map_location=dev, weights_only=False)
+        p.device = p.indexer.device = dev
 
     lo, hi = block_bounds(cfg.start, cfg.stop, rank, world_size)
     if not cfg.quiet:
@@ -421,9 +433,11 @@ def run_data_parallel(
 ) -> Path:
     """Index a run across several devices of one node and merge the outputs.
 
-    Each device runs in its own process: it calibrates on the same seed frames
-    as every other device, then indexes a contiguous block of frames. The parts
-    are merged into ``output`` in frame order. A single device runs inline.
+    Calibration runs once, in the calling process on the first device, and is
+    saved beside the parts. Each device then runs in its own process, loads
+    that calibration, and indexes a contiguous block of frames. A device may be
+    listed more than once to run several workers on it. The parts are merged
+    into ``output`` in frame order. A single device runs inline.
     Parameters not listed below take their meaning and default from
     :class:`Probixi`, :meth:`Probixi.calibrate`, and
     :meth:`Probixi.index_frame_stream`.
@@ -517,12 +531,23 @@ def run_data_parallel(
     )
 
     part_paths = [_part_path(output, r) for r in range(world)]
+    calibration = Path(f"{output}.calibration.pt")
     for part in part_paths:  # drop stale parts from a previous run
         _remove_part(part)
+    calibration.unlink(missing_ok=True)
     if world == 1:
         # inline: no process overhead, and works for a single cpu/mps device
         run_block(0, 1, dev_list[0], cfg, part_paths[0])
     else:
+        # the worker thread count keeps CPU reductions in the order a rank would use
+        if cfg.threads is not None and cfg.threads > 0:
+            torch.set_num_threads(cfg.threads)
+        if dev_list[0].type == "cuda":
+            torch.cuda.set_device(dev_list[0])
+        torch.save(_calibrated(dev_list[0], cfg), calibration)
+        if dev_list[0].type == "cuda":
+            torch.cuda.empty_cache()
+        cfg.calibration_file = str(calibration)
         spawn(
             _spawn_entry,
             args=(world, dev_list, cfg, str(output)),
@@ -549,6 +574,7 @@ def run_data_parallel(
     if not keep_parts:
         for part in part_paths:
             _remove_part(part)
+        calibration.unlink(missing_ok=True)
     return Path(output)
 
 

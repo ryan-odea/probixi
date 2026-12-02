@@ -76,6 +76,10 @@ class ScaleReference:
         self.noise_model = noise_model
         self._idx: Optional[Tensor] = None
 
+    def __getstate__(self):
+        # pending fits are weak references that belong to this process
+        return {k: v for k, v in self.__dict__.items() if k != "_pending"}
+
     def _combination(self) -> str:
         return (
             "calibrated"
