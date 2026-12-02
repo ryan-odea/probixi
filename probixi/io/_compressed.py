@@ -13,7 +13,6 @@ from pathlib import Path
 import h5py
 import numpy as np
 import torch
-from deflate import zlib_decompress
 
 from .assemble import assemble_batch
 
@@ -351,6 +350,8 @@ def _load(fd, offset, size, codec, out):
     if codec is None:
         n = os.preadv(fd, [out], offset)
     else:
+        from deflate import zlib_decompress
+
         out[:] = np.frombuffer(
             zlib_decompress(os.pread(fd, size, offset), len(out)), np.uint8
         )

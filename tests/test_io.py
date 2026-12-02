@@ -464,3 +464,12 @@ def test_a_chunk_header_the_device_path_rejects_falls_back_to_h5py(
     np.testing.assert_array_equal(np.concatenate([b for _, b in batches]), data)
     with pytest.raises(RuntimeError, match="size/block header"):
         list(_compressed._read_batches(files, list(files), [(0, 12)], True, None))
+
+
+def test_the_device_reader_imports_without_the_deflate_package(monkeypatch):
+    import importlib
+    import sys
+
+    monkeypatch.setitem(sys.modules, "deflate", None)
+    monkeypatch.delitem(sys.modules, "probixi.io._compressed", raising=False)
+    assert importlib.import_module("probixi.io._compressed").Layout
