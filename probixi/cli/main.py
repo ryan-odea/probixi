@@ -77,7 +77,7 @@ def _parse_int_radius(value: Optional[str]) -> Optional[tuple[float, float, floa
 DB_MAX_LATTICES = 3
 
 
-def _parse_max_lattices(ctx, param, value):
+def _auto_or_positive_int(ctx, param, value):
     text = str(value).strip().lower()
     if text == "auto":
         return "auto"
@@ -91,14 +91,14 @@ def _parse_max_lattices(ctx, param, value):
     return n
 
 
-def _run_multi_gpu(device_list: list, opts: dict, refine, integrate) -> None:
+def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -> None:
     from probixi.indexer import SeedConfig
     from probixi.tools.multigpu import run_data_parallel
 
     kw = dict(opts)
     if kw.pop("peaks_only") or kw.pop("render") or kw.pop("gif"):
         raise click.UsageError(
-            "--devices/--gpus supports the indexing path only "
+            "--devices, --gpus and --workers-per-gpu support the indexing path only "
             "(not --peaks-only, --render, or --gif)"
         )
     for name in (
@@ -207,7 +207,7 @@ def _run_multi_gpu(device_list: list, opts: dict, refine, integrate) -> None:
     "--max-lattices",
     default="auto",
     show_default=True,
-    callback=_parse_max_lattices,
+    callback=_auto_or_positive_int,
     help="Lattices to search per frame; indexed peaks are removed between passes. "
     "auto is 3 for a .db output, which records the enrichment of every lattice "
     "for the merge to gate, and 1 otherwise.",
@@ -244,6 +244,13 @@ def _run_multi_gpu(device_list: list, opts: dict, refine, integrate) -> None:
     type=int,
     default=None,
     help="CPU threads per multi-GPU worker (default: cpu_count // n_workers).",
+)
+@click.option(
+    "--workers-per-gpu",
+    default="1",
+    callback=_auto_or_positive_int,
+    help="Indexing workers on each device, or auto for as many as fit the free "
+    "GPU memory and two CPU cores each. Calibration runs once for all of them.",
 )
 @click.option(
     "--noise-mode",
@@ -424,6 +431,7 @@ def main(
     devices: Optional[str],
     gpus: Optional[int],
     threads_per_worker: Optional[int],
+    workers_per_gpu: int | str,
     noise_mode: str,
     warmup_frames: int,
     noise_decay: float,
@@ -477,7 +485,8 @@ def main(
         click.echo()
 
     device_list = _resolve_cli_devices(device, devices, gpus)
-    if device_list is None or len(device_list) <= 1:
+    several = workers_per_gpu != 1 or (device_list is not None and len(device_list) > 1)
+    if not several:
         from probixi.tools.multigpu import cap_torch_threads
 
         cap_torch_threads(threads_per_worker)  # multi-device workers cap their own
@@ -504,7 +513,7 @@ def main(
     integrate_cfg = IntegrateConfig(
         aperture=aperture, shell_disk=shell_disk, radii=radii
     )
-    if device_list is not None and len(device_list) > 1:
+    if several:
         _run_multi_gpu(device_list, opts, refine_cfg, integrate_cfg)
         return
 

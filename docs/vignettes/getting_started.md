@@ -53,7 +53,8 @@ The device defaults to `auto`, which picks CUDA, then Apple MPS, then CPU.
 | `--peaks-only` | Peakfinding only, with no cell. `-o` is then a directory of CXI peak files for `indexamajig --peaks=cxi`, or a DuckDB file. |
 | `--start`, `--stop` | Frame range, start inclusive and stop exclusive. |
 | `--device` | Torch device, for example `cuda`, `cuda:1`, `mps`, or `cpu`. |
-| `--gpus N`, `--devices` | Split the run into contiguous blocks across N GPUs, or an explicit device list, and merge the outputs in order. |
+| `--gpus N`, `--devices` | Split the run into contiguous blocks across N GPUs, or an explicit device list, and merge the outputs in order. Calibration runs once, and every worker starts from it. |
+| `--workers-per-gpu` | Workers on each device, `1` by default. `auto` starts as many as fit in the free GPU memory after calibration, at most one per two CPU cores. |
 | `--threads-per-worker` | CPU threads per GPU worker. |
 | `--panel` | Panel name for peaks that fall outside every geometry panel. Default `0`. |
 | `--gif` | Write an animation of the noise model over the first `--seed-frames` frames of the run. |

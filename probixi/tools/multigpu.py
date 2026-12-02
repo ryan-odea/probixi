@@ -243,6 +243,22 @@ class BlockConfig:
     calibration_file: Optional[str] = None
 
 
+_WORKER_RESERVE = (
+    1 << 30
+)  # bytes per worker for its CUDA context and library workspaces
+
+
+def _workers_that_fit(dev: torch.device, n_devices: int) -> tuple[int, int, int]:
+    # workers per device as the smaller of the memory and the two-cores-per-worker bounds
+    by_cores = max(1, usable_cpus() // (2 * n_devices))
+    if dev.type != "cuda":
+        return 1, 1, by_cores
+    free, _ = torch.cuda.mem_get_info(dev)
+    need = 2 * torch.cuda.max_memory_reserved(dev) + _WORKER_RESERVE
+    by_memory = max(1, free // need)
+    return min(by_memory, by_cores), by_memory, by_cores
+
+
 def _part_path(output: PathLike, rank: int) -> Path:
     return Path(f"{output}.rank{rank}")
 
@@ -428,6 +444,7 @@ def run_data_parallel(
     cell_calibrate_after: int = 200,
     accelerated_calibration: bool = True,
     threads_per_worker: Optional[int] = None,
+    workers_per_gpu: Union[int, str] = 1,
     keep_parts: bool = False,
     quiet: bool = False,
 ) -> Path:
@@ -471,6 +488,11 @@ def run_data_parallel(
     threads_per_worker : int, optional
         CPU threads per worker. With several devices the default divides the
         CPU count between them.
+    workers_per_gpu : int or "auto", default 1
+        Workers on each listed device. ``"auto"`` starts, on every CUDA device,
+        as many as fit in the free memory left after calibration, taking twice
+        the calibration's peak memory plus 1 GiB per worker, and at most one
+        worker per two CPU cores. A CPU or MPS device keeps one worker.
     keep_parts : bool, default False
         Keep the per-device parts after the merge.
     quiet : bool, default False
@@ -483,8 +505,12 @@ def run_data_parallel(
     """
     dev_list = resolve_devices(devices)
     _validate_cuda_devices(dev_list)
+    auto = workers_per_gpu == "auto"
+    if not auto:
+        dev_list = [d for d in dev_list for _ in range(int(workers_per_gpu))]
     world = len(dev_list)
-    if threads_per_worker is None and world > 1:
+    given_threads = threads_per_worker
+    if threads_per_worker is None and (world > 1 or auto):
         threads_per_worker = max(1, usable_cpus() // world)
 
     # resolve the absolute frame range once (metadata-only scan)
@@ -530,24 +556,40 @@ def run_data_parallel(
         db=is_duckdb_path(output),
     )
 
-    part_paths = [_part_path(output, r) for r in range(world)]
     calibration = Path(f"{output}.calibration.pt")
+    calibration.unlink(missing_ok=True)
+    cuda = dev_list[0].type == "cuda"
+    if world > 1 or auto:
+        # the worker thread count keeps CPU reductions in the order a rank would use
+        if cfg.threads is not None and cfg.threads > 0:
+            torch.set_num_threads(cfg.threads)
+        if cuda:
+            torch.cuda.set_device(dev_list[0])
+            torch.cuda.reset_peak_memory_stats(dev_list[0])
+        torch.save(_calibrated(dev_list[0], cfg), calibration)
+        if cuda:
+            torch.cuda.empty_cache()
+        cfg.calibration_file = str(calibration)
+    if auto:
+        n, by_memory, by_cores = _workers_that_fit(dev_list[0], world)
+        if not quiet:
+            print(
+                f"{n} worker(s) per device: free memory fits {by_memory}, "
+                f"{usable_cpus()} cores fit {by_cores}",
+                flush=True,
+            )
+        dev_list = [d for d in dev_list for _ in range(n)]
+        world = len(dev_list)
+        if given_threads is None:
+            cfg.threads = max(1, usable_cpus() // world)
+
+    part_paths = [_part_path(output, r) for r in range(world)]
     for part in part_paths:  # drop stale parts from a previous run
         _remove_part(part)
-    calibration.unlink(missing_ok=True)
     if world == 1:
         # inline: no process overhead, and works for a single cpu/mps device
         run_block(0, 1, dev_list[0], cfg, part_paths[0])
     else:
-        # the worker thread count keeps CPU reductions in the order a rank would use
-        if cfg.threads is not None and cfg.threads > 0:
-            torch.set_num_threads(cfg.threads)
-        if dev_list[0].type == "cuda":
-            torch.cuda.set_device(dev_list[0])
-        torch.save(_calibrated(dev_list[0], cfg), calibration)
-        if dev_list[0].type == "cuda":
-            torch.cuda.empty_cache()
-        cfg.calibration_file = str(calibration)
         spawn(
             _spawn_entry,
             args=(world, dev_list, cfg, str(output)),

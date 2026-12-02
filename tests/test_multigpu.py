@@ -341,3 +341,49 @@ def test_cap_torch_threads_never_exceeds_the_usable_cores(monkeypatch):
         assert multigpu.cap_torch_threads(1) == 1  # an explicit limit wins
     finally:
         torch.set_num_threads(before)
+
+
+def test_auto_workers_take_the_smaller_of_the_memory_and_core_bounds(monkeypatch):
+    import torch
+
+    from probixi.tools import multigpu
+
+    gib = 1 << 30
+    monkeypatch.setattr(multigpu, "usable_cpus", lambda: 16)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (90 * gib, 96 * gib))
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda dev: 4 * gib)
+    cuda = torch.device("cuda:0")
+    assert multigpu._workers_that_fit(cuda, 1) == (8, 10, 8)
+    assert multigpu._workers_that_fit(cuda, 4) == (2, 10, 2)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda dev: 20 * gib)
+    assert multigpu._workers_that_fit(cuda, 1) == (2, 2, 8)
+    assert multigpu._workers_that_fit(torch.device("cpu"), 1)[0] == 1
+
+
+def test_auto_workers_on_the_cpu_calibrate_once_and_run_inline(tmp_path, monkeypatch):
+    import probixi.probixi as pp
+    from probixi.tools.multigpu import run_data_parallel
+
+    lst_path, geom_path = _synthetic_noise_run(tmp_path)
+    calls = []
+    calibrate = pp.Probixi.calibrate
+    monkeypatch.setattr(
+        pp.Probixi,
+        "calibrate",
+        lambda self, *a, **k: calls.append(1) or calibrate(self, *a, **k),
+    )
+    out = tmp_path / "auto.duckdb"
+    run_data_parallel(
+        lst_path,
+        geom_path,
+        CELL_FIXTURE,
+        out,
+        devices=["cpu"],
+        workers_per_gpu="auto",
+        seed_frames=4,
+        batch_size=4,
+        threads_per_worker=2,
+        quiet=True,
+    )
+    assert calls == [1]
+    assert out.is_file() and not Path(f"{out}.calibration.pt").exists()
