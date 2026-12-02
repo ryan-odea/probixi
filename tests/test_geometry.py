@@ -23,10 +23,10 @@ def test_wavelength_from_photon_energy(geometry):
 
 
 def test_beam_center_from_single_panel(geometry):
-    # beam_center = (-corner_y, -corner_x) for a single panel
+    # beam_center = (-corner_y - 0.5, -corner_x - 0.5) for a single panel
     row, col = geometry.beam_center
-    assert row == pytest.approx(1080.459892)
-    assert col == pytest.approx(1020.401102)
+    assert row == pytest.approx(1079.959892)
+    assert col == pytest.approx(1019.901102)
 
 
 def test_bad_regions_parsed(geometry):
@@ -75,7 +75,7 @@ def test_clen_given_as_hdf5_path_is_not_a_distance(tmp_path):
 
 
 def test_multi_panel_beam_center_is_shared_data_space_center(tmp_path):
-    # Both panels put the beam at (min_ss - corner_y, min_fs - corner_x) = (5, 15)
+    # Both panels put the beam at (min_ss - corner_y - 0.5, min_fs - corner_x - 0.5)
     path = tmp_path / "p.geom"
     path.write_text(
         "res = 13333.3\nwavelength = 1.0\nclen = 0.1\n"
@@ -89,10 +89,10 @@ def test_multi_panel_beam_center_is_shared_data_space_center(tmp_path):
     geom = read_geometry(path)
     assert len(geom.panels) == 2
     row, col = geom.beam_center
-    assert row == pytest.approx(5.0)
-    assert col == pytest.approx(15.0)
+    assert row == pytest.approx(4.5)
+    assert col == pytest.approx(14.5)
     # a multi-panel geometry builds the indexer dict
-    assert geom.to_dict()["beam_center"] == (pytest.approx(5.0), pytest.approx(15.0))
+    assert geom.to_dict()["beam_center"] == (pytest.approx(4.5), pytest.approx(14.5))
 
 
 def test_data_layout_parsed_from_eiger(geometry):

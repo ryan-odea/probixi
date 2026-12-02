@@ -135,8 +135,8 @@ def test_db_geometry_and_cell_metadata(geometry_dict, cell, tmp_path, geom_file)
             "SELECT beam_center_row, beam_center_col, clen, pixel_size, wavelength, "
             "n_panels, geometry_file FROM geometry"
         ).fetchone()
-        assert g[0] == pytest.approx(geometry_dict["beam_center"][0])
-        assert g[1] == pytest.approx(geometry_dict["beam_center"][1])
+        assert g[0] == pytest.approx(geometry_dict["beam_center"][0] + 0.5)
+        assert g[1] == pytest.approx(geometry_dict["beam_center"][1] + 0.5)
         assert g[2] == pytest.approx(geometry_dict["clen"])
         assert g[5] == 1  # single Eiger panel
         assert geom_file.read_text() in g[6]
@@ -946,3 +946,29 @@ def test_flushes_behind_the_stream_write_the_same_tables(
     inline = write(tmp_path / "inline.duckdb", False)
     assert behind == inline
     assert len(behind["frames"]) == 12 and len(behind["crystals"]) == 6
+
+
+def test_db_positions_follow_the_crystfel_pixel_convention(
+    geometry_dict, cell, tmp_path
+):
+    out = tmp_path / "out.duckdb"
+    result = _make_index_result(cell)
+    result.predicted_hkl = torch.tensor([[1, 0, 0], [0, 1, -1]], dtype=torch.long)
+    result.predicted_positions = torch.tensor([[40.0, 55.0], [70.0, 30.0]])
+    result.predicted_intensities = torch.tensor([1200.0, 800.0])
+    result.predicted_sigmas = torch.tensor([35.0, 28.0])
+    result.predicted_peak = torch.tensor([300.0, 200.0])
+    result.predicted_background = torch.tensor([2.5, 2.25])
+    with DuckDBOffloader(out, geometry=geometry_dict, cell=cell) as off:
+        off.write(result)
+    conn = duckdb.connect(str(out), read_only=True)
+    try:
+        peaks = conn.execute("SELECT ss, fs FROM peaks ORDER BY ss, fs").fetchall()
+        want = sorted(tuple(p) for p in (result.positions + 0.5).tolist())
+        assert [v for p in peaks for v in p] == pytest.approx(
+            [v for p in want for v in p]
+        )
+        refl = conn.execute("SELECT ss, fs FROM reflections ORDER BY h DESC").fetchall()
+        assert refl == [(40.5, 55.5), (70.5, 30.5)]
+    finally:
+        conn.close()

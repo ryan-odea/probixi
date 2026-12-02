@@ -348,9 +348,9 @@ def test_peak_resolution_uses_panel_geometry(tmp_path):
             b = w._resolution_nm_inv_many([(float(ss + 4), float(fs))])[0]
             assert a == pytest.approx(b, rel=1e-5), f"({ss}, {fs}) vs ({ss + 4}, {fs})"
 
-    # and the value is the geometry's: panel 0 (0, 0) sits at lab (+10, -1.5) px
+    # and the value is the geometry's: panel 0 (0, 0) sits at lab (+10.5, -1.0) px
     g = geom.to_dict()
-    r_m = math.hypot(10.0, 1.5) * float(g["pixel_size"])
+    r_m = math.hypot(10.5, 1.0) * float(g["pixel_size"])
     want = (
         2.0
         * math.sin(0.5 * math.atan2(r_m, float(g["clen"])))
@@ -485,4 +485,33 @@ def test_header_geometry_carries_a_refitted_camera_length(
     new = next(x for x in out.read_text().splitlines() if x.strip().startswith("clen"))
     assert float(new.split("=")[1].split(";")[0]) == pytest.approx(
         float(old.split("=")[1].split(";")[0]) - 0.001
+    )
+
+
+def test_stream_positions_follow_the_crystfel_pixel_convention(
+    tmp_path, geometry_dict, cell
+):
+    # CrystFEL puts a pixel's centre at index + 0.5 and its geometry corners at its edge
+    out = tmp_path / "indexed.stream"
+    result = _make_index_result(cell)
+    with DataOffloader(out, geometry=geometry_dict, cell=cell) as off:
+        off.write(result)
+    lines = out.read_text().splitlines()
+    peaks = lines[
+        lines.index("Peaks from peak search") + 2 : lines.index("End of peak list")
+    ]
+    written = [v for p in peaks for v in (float(p.split()[1]), float(p.split()[0]))]
+    assert written == pytest.approx(
+        (result.positions + 0.5).flatten().tolist(), abs=0.01
+    )
+    crystal = _section(lines, "--- Begin crystal", "--- End crystal")
+    rows = crystal[
+        crystal.index("End of reflections") - 3 : crystal.index("End of reflections")
+    ]
+    written = sorted((float(r.split()[8]), float(r.split()[7])) for r in rows)
+    expected = sorted(
+        tuple(p) for p in (result.positions[result.indexed_mask] + 0.5).tolist()
+    )
+    assert [v for rc in written for v in rc] == pytest.approx(
+        [v for rc in expected for v in rc], abs=0.06
     )

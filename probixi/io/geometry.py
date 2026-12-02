@@ -100,9 +100,11 @@ class Geometry:
         Detector distance in m, ``clen`` plus the mean ``coffset``. ``None`` until
         an HDF5-path ``clen`` is read from the data.
     beam_center : tuple[float, float], optional
-        Beam position ``(row, col)`` in data-space pixels: the panel mean of
-        ``min_ss - corner_y`` and ``min_fs - corner_x``, which assumes
-        ``fs = +x`` and ``ss = +y``.
+        Beam position ``(row, col)`` in data-space pixels, an array index whose
+        integer values are pixel centres: the panel mean of
+        ``min_ss - corner_y - 0.5`` and ``min_fs - corner_x - 0.5``, which assumes
+        ``fs = +x`` and ``ss = +y``. CrystFEL places a pixel's centre half a pixel
+        from its corner, at ``fs + 0.5``.
     wavelength : float, optional
         Wavelength in Å, from ``wavelength`` or ``photon_energy``. ``None`` until
         an HDF5-path photon energy is read from the data. The path takes a
@@ -293,8 +295,8 @@ def _beam_center(panels: dict[str, dict]) -> Optional[tuple[float, float]]:
     cols: list[float] = []
     for p in panels.values():
         try:
-            rows.append(float(p.get("min_ss", 0.0)) - float(p["corner_y"]))
-            cols.append(float(p.get("min_fs", 0.0)) - float(p["corner_x"]))
+            rows.append(float(p.get("min_ss", 0.0)) - float(p["corner_y"]) - 0.5)
+            cols.append(float(p.get("min_fs", 0.0)) - float(p["corner_x"]) - 0.5)
         except (KeyError, TypeError, ValueError):
             continue
     if not rows:

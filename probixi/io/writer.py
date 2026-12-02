@@ -180,7 +180,7 @@ class _StreamWriter:
         for (row, col), intensity, recip in zip(positions, intensities, recips):
             # fs = column (fast scan), ss = row (slow scan)
             peak_rows.append(
-                f"{col:7.2f} {row:7.2f} {recip:10.2f} {intensity:10.2f}   "
+                f"{col + 0.5:7.2f} {row + 0.5:7.2f} {recip:10.2f} {intensity:10.2f}   "
                 f"{self._panel_for(col, row)}"
             )
 
@@ -462,7 +462,7 @@ class DataOffloader(_StreamWriter):
             lines.append(
                 f"{int(h):4d} {int(k):4d} {int(l):4d} {intensity:10.2f} "
                 f"{sigma:10.2f} {peak:10.2f} {background:10.2f} "
-                f"{col:6.1f} {row:6.1f} {self._panel_for(col, row)}"
+                f"{col + 0.5:6.1f} {row + 0.5:6.1f} {self._panel_for(col, row)}"
             )
         lines += ["End of reflections", "--- End crystal"]
         return lines

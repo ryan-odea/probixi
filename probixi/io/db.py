@@ -585,7 +585,10 @@ class DuckDBOffloader(_StreamWriter):
     def _write_metadata_tables(self) -> None:
         assert self._conn is not None
         g = self.geometry
-        bc = g.get("beam_center") or (None, None)
+        bc = [
+            None if v is None else float(v) + 0.5
+            for v in g.get("beam_center") or (None, None)
+        ]
         wavelength = g.get("wavelength")
         photon_eV = (
             EV_ANGSTROM / float(wavelength) if wavelength not in (None, 0.0) else None
@@ -842,8 +845,8 @@ class DuckDBOffloader(_StreamWriter):
         recips[has] = np.fmax(0.0, np.fmax.reduceat(recip, starts))
         columns = (
             np.repeat(fid, n),
-            col,
-            row,
+            col + 0.5,
+            row + 0.5,
             intensity,
             recip,
             self._panels_for(col, row),
@@ -864,8 +867,8 @@ class DuckDBOffloader(_StreamWriter):
             np.repeat(fid, n),
             *np.concatenate(hkl, axis=1),
             *np.concatenate(vals, axis=1),
-            col,
-            row,
+            col + 0.5,
+            row + 0.5,
             self._panels_for(col, row),
             self._recips(fid, n, row, col),
             (np.where(recorded, n_pix, 0).astype(np.int64), recorded),

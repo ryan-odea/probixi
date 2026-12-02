@@ -37,13 +37,14 @@ def _panel_tensor(
         if fs is None or ss is None:
             return None
         try:
+            # corners are pixel edges and array indices are pixel centres
             row = [
                 float(min_ss),
                 float(max_ss),
                 float(min_fs),
                 float(max_fs),
-                float(corner_x),
-                float(corner_y),
+                float(corner_x) + 0.5 * (fs[0] + ss[0]),
+                float(corner_y) + 0.5 * (fs[1] + ss[1]),
                 fs[0],
                 fs[1],
                 ss[0],

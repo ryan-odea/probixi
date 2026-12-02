@@ -253,8 +253,8 @@ def test_lab_radius_map_follows_panel_placement_not_array_index(tmp_path):
     R = _lab_radius_map(geom, (8, 4))
     assert R is not None and tuple(R.shape) == (8, 4)
 
-    # panel 0 pixel (0, 0) sits at lab (+10, -1.5)
-    assert float(R[0, 0]) == pytest.approx(math.hypot(10.0, 1.5), abs=1e-4)
+    # panel 0 pixel (0, 0) sits at lab (+10.5, -1.0)
+    assert float(R[0, 0]) == pytest.approx(math.hypot(10.5, 1.0), abs=1e-4)
     # mirror pairs: equal lab radius from array rows four apart
     for ss in range(4):
         for fs in range(4):

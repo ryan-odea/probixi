@@ -329,10 +329,10 @@ def test_mask_edge_pixels_masks_panel_border(tmp_path, cell_file):
 
 
 def test_lab_frame_bad_region_masks_expected_pixels(tmp_path, cell_file):
-    # Lab (x, y) = (fs - 2.5, ss - 3.5) px, so [-0.6, 0.6]^2 covers fs 2-3 and ss 3-4
+    # A pixel centre sits at lab (fs - 2, ss - 3) so the box covers fs 2-3 and ss 3-4
     h, w = 8, 6
     geom_path = _single_panel_geom(
-        tmp_path, h=h, w=w, lab_bad_region=(-0.6, 0.6, -0.6, 0.6)
+        tmp_path, h=h, w=w, lab_bad_region=(-0.1, 1.1, -0.1, 1.1)
     )
     frames = np.full((4, h, w), 100.0, dtype=np.float32)
     _, lst = sim.write_cxi_run(tmp_path, frames)

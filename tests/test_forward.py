@@ -119,8 +119,8 @@ def _flat_two_panel():
             "max_ss": 9,
             "min_fs": 0,
             "max_fs": 9,
-            "corner_x": 0 - bc_col,
-            "corner_y": 0 - bc_row,
+            "corner_x": 0 - bc_col - 0.5,
+            "corner_y": 0 - bc_row - 0.5,
             "fs": "+1.0x +0.0y",
             "ss": "+0.0x +1.0y",
         },
@@ -129,8 +129,8 @@ def _flat_two_panel():
             "max_ss": 9,
             "min_fs": 10,
             "max_fs": 19,
-            "corner_x": 10 - bc_col,
-            "corner_y": 0 - bc_row,
+            "corner_x": 10 - bc_col - 0.5,
+            "corner_y": 0 - bc_row - 0.5,
             "fs": "+1.0x +0.0y",
             "ss": "+0.0x +1.0y",
         },
@@ -146,9 +146,9 @@ def _flat_two_panel():
 
 def test_panel_model_uses_physical_position_on_rotated_panel():
     g = _rotated_two_panel()
-    # (row=3, col=15) on panel B -> physical (2, 0)
+    # (row=3, col=15) on panel B -> physical (1.5, 0.5)
     q = detector_to_q(torch.tensor([[3.0, 15.0]], dtype=DT), g)
-    expected = torch.tensor(_q_from_physical(2.0, 0.0, g), dtype=DT)
+    expected = torch.tensor(_q_from_physical(1.5, 0.5, g), dtype=DT)
     assert torch.allclose(q[0], expected, atol=1e-6)
     # the flat mapping would give a different (wrong) q
     flat = torch.tensor(_q_from_physical(15.0 - 12.5, 3.0 - 5.0, g), dtype=DT)

@@ -206,11 +206,11 @@ four times the area a Gaussian of width $\sigma_{\max}$ and peak response $R_B$ 
 
 ### 4.1 The forward model
 
-A detector pixel $(i, j)$ maps to laboratory coordinates through its panel's origin $(c_x, c_y)$ and basis vectors $\mathbf f = (f_x, f_y)$, $\mathbf s = (s_x, s_y)$ (in pixel units, from the geometry file; `_lab_xy_pixels`, `indexer/forward.py`):
+A detector pixel $(i, j)$ maps to laboratory coordinates through its panel's corner $(c_x, c_y)$ and basis vectors $\mathbf f = (f_x, f_y)$, $\mathbf s = (s_x, s_y)$ (in pixel units, from the geometry file; `_lab_xy_pixels`, `indexer/forward.py`). The array indices $(i, j)$ are pixel centres. CrystFEL places the corner at the outer edge of the panel's first pixel, so the centre of that pixel lies half a pixel along $\mathbf f$ and $\mathbf s$ from it:
 
 $$
-x_{\text{px}} = c_x + (j - j_{\min})\,f_x + (i - i_{\min})\,s_x, \qquad
-y_{\text{px}} = c_y + (j - j_{\min})\,f_y + (i - i_{\min})\,s_y,
+x_{\text{px}} = c_x + (j - j_{\min} + \tfrac12)\,f_x + (i - i_{\min} + \tfrac12)\,s_x, \qquad
+y_{\text{px}} = c_y + (j - j_{\min} + \tfrac12)\,f_y + (i - i_{\min} + \tfrac12)\,s_y,
 $$
 
 and, with pixel size $p$ (Å), camera length $L$ (Å) and the incident direction $\mathbf s_0 = (0,0,1)$ (`detector_to_q`, `forward.py`):

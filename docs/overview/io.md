@@ -26,7 +26,7 @@ Frames are read lazily on a background thread, a few batches ahead of the GPU. O
 
 ### CrystFEL stream
 
-An output ending in `.stream` is the CrystFEL text format read by `partialator` and `process_hkl`. It carries only what CrystFEL reads. A reflection whose signal disk touches the mask, the frame edge, or another predicted disk is left out of the stream, as is a peak bordering the mask; the database keeps both, flagged by pixel counts.
+An output ending in `.stream` is the CrystFEL text format read by `partialator` and `process_hkl`. It carries only what CrystFEL reads. Its peak and reflection positions follow CrystFEL's convention, in which the centre of a pixel lies at its array index plus 0.5. A reflection whose signal disk touches the mask, the frame edge, or another predicted disk is left out of the stream, as is a peak bordering the mask; the database keeps both, flagged by pixel counts.
 
 The stream header states one `--int-radius`, and a reader that rebuilds the counting variance from it assumes every reflection has that disk. `probixi` therefore integrates every reflection of a stream with one disk, the calibrated one or the one given by `--int-radius R_DISK,R_IN,R_OUT`, and warns that it does so. The disk that grows with resolution ([Integration aperture](indexing.md#integration-aperture)) goes to the database, which records the pixel count of each disk. `--disk shell` forces the growing disk into a stream; the header then states the largest disk. Give every part of a split run the same `--int-radius`, because each part otherwise calibrates its own radii and the joined stream keeps the header of the first part. For TorchSX, write a database.
 
@@ -34,7 +34,7 @@ The stream header states one `--int-radius`, and a reader that rebuilds the coun
 
 ### Database
 
-An output ending in `.db` or `.duckdb` is a [DuckDB](https://duckdb.org/) database. Every file-event has a row in `frames`, indexed or not, and lattices, reflections, and peaks link to it by `frame_id`, the first 16 hex digits of the SHA-1 of `filename//event`. The key is deterministic, so a peaks-only pass, an indexed pass, and separate multi-GPU shards agree on which row is which frame. Under `--start`/`--stop` or a multi-GPU run, each writer fills only the frame range it owns.
+An output ending in `.db` or `.duckdb` is a [DuckDB](https://duckdb.org/) database. Positions in the database (`fs` and `ss` of peaks and reflections, and the geometry's `beam_center_row` and `beam_center_col`) follow the same convention as the stream, in which the centre of a pixel lies at its array index plus 0.5. Every file-event has a row in `frames`, indexed or not, and lattices, reflections, and peaks link to it by `frame_id`, the first 16 hex digits of the SHA-1 of `filename//event`. The key is deterministic, so a peaks-only pass, an indexed pass, and separate multi-GPU shards agree on which row is which frame. Under `--start`/`--stop` or a multi-GPU run, each writer fills only the frame range it owns.
 
 Four metadata tables are written once, at the start of the run.
 
