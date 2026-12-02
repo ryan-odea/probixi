@@ -279,7 +279,6 @@ def test_a_rank_loaded_from_the_shared_calibration_matches_one_that_calibrates(
 ):
     import dataclasses
 
-    import duckdb
     import torch
 
     from probixi.tools.multigpu import _calibrated
@@ -299,21 +298,28 @@ def test_a_rank_loaded_from_the_shared_calibration_matches_one_that_calibrates(
     )
     shared = tmp_path / "calibration.pt"
     torch.save(_calibrated(torch.device("cpu"), cfg), shared)
+    loading = dataclasses.replace(cfg, calibration_file=str(shared))
     own, loaded = tmp_path / "own.duckdb", tmp_path / "loaded.duckdb"
-    run_block(1, 2, "cpu", cfg, own)
-    run_block(
-        1, 2, "cpu", dataclasses.replace(cfg, calibration_file=str(shared)), loaded
-    )
+    run_block(0, 2, "cpu", cfg, own)
+    run_block(0, 2, "cpu", loading, loaded)
+    assert len(_frames(own)) == 4
+    assert _frames(loaded) == _frames(own)
 
-    def frames(path):
-        with duckdb.connect(str(path), read_only=True) as c:
-            return c.execute(
-                "SELECT frame_index, n_peaks, peak_resolution_nm_inv FROM frames "
-                "ORDER BY frame_index"
-            ).fetchall()
+    # a later block warms its noise model on the frames before it, as one run would
+    whole, later = tmp_path / "whole.duckdb", tmp_path / "later.duckdb"
+    run_block(0, 1, "cpu", loading, whole)
+    run_block(1, 2, "cpu", loading, later)
+    assert _frames(later) == _frames(whole)[4:]
 
-    assert len(frames(own)) == 4
-    assert frames(loaded) == frames(own)
+
+def _frames(path):
+    import duckdb
+
+    with duckdb.connect(str(path), read_only=True) as c:
+        return c.execute(
+            "SELECT frame_index, n_peaks, peak_resolution_nm_inv FROM frames "
+            "ORDER BY frame_index"
+        ).fetchall()
 
 
 def test_usable_cpus_follows_the_affinity_mask(monkeypatch):
@@ -343,7 +349,9 @@ def test_cap_torch_threads_never_exceeds_the_usable_cores(monkeypatch):
         torch.set_num_threads(before)
 
 
-def test_auto_workers_take_the_smaller_of_the_memory_and_core_bounds(monkeypatch):
+def test_auto_workers_take_the_smallest_of_the_memory_core_and_frame_bounds(
+    monkeypatch,
+):
     import torch
 
     from probixi.tools import multigpu
@@ -353,11 +361,27 @@ def test_auto_workers_take_the_smaller_of_the_memory_and_core_bounds(monkeypatch
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev: (90 * gib, 96 * gib))
     monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda dev: 4 * gib)
     cuda = torch.device("cuda:0")
-    assert multigpu._workers_that_fit(cuda, 1) == (8, 10, 8)
-    assert multigpu._workers_that_fit(cuda, 4) == (2, 10, 2)
+    many = 100 * multigpu.MIN_FRAMES_PER_WORKER
+    assert multigpu._workers_that_fit(cuda, 1, many) == (8, 10, 8, 100)
+    assert multigpu._workers_that_fit(cuda, 4, many) == (2, 10, 2, 25)
+    # 5000 frames on one device: two workers of 2500, not eight of 625
+    assert multigpu._workers_that_fit(cuda, 1, 5000) == (2, 10, 8, 2)
     monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda dev: 20 * gib)
-    assert multigpu._workers_that_fit(cuda, 1) == (2, 2, 8)
-    assert multigpu._workers_that_fit(torch.device("cpu"), 1)[0] == 1
+    assert multigpu._workers_that_fit(cuda, 1, many) == (2, 2, 8, 100)
+    assert multigpu._workers_that_fit(torch.device("cpu"), 1, many)[0] == 1
+
+
+def test_a_bare_cuda_device_gets_the_current_index(monkeypatch):
+    import torch
+
+    from probixi.tools import multigpu
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    assert multigpu.resolve_devices(["cuda", "cuda:1"]) == [
+        torch.device("cuda:0"),
+        torch.device("cuda:1"),
+    ]
 
 
 def test_auto_workers_on_the_cpu_calibrate_once_and_run_inline(tmp_path, monkeypatch):

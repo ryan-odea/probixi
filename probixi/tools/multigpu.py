@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,6 +62,16 @@ def resolve_devices(
     out = [torch.device(d) for d in devices]
     if not out:
         raise ValueError("devices must be non-empty")
+    # a worker's set_device needs an index; 'cuda' means the current device
+    if (
+        any(d.type == "cuda" and d.index is None for d in out)
+        and torch.cuda.is_available()
+    ):
+        current = torch.cuda.current_device()
+        out = [
+            torch.device("cuda", current) if d == torch.device("cuda") else d
+            for d in out
+        ]
     return out
 
 
@@ -246,17 +257,34 @@ class BlockConfig:
 _WORKER_RESERVE = (
     1 << 30
 )  # bytes per worker for its CUDA context and library workspaces
+MIN_FRAMES_PER_WORKER = 2000  # frames auto gives each worker at least
+WARM_FRAMES = 500  # frames before a block folded into its noise model
 
 
-def _workers_that_fit(dev: torch.device, n_devices: int) -> tuple[int, int, int]:
-    # workers per device as the smaller of the memory and the two-cores-per-worker bounds
+def _warm_noise(p, lo: int, cfg) -> int:
+    # a block starts from the noise model a single run would have: the frames before it
+    first = max(cfg.start, lo - WARM_FRAMES)
+    if lo <= first or cfg.noise_mode != "online" or cfg.recalibrate_every is not None:
+        return 0
+    floor = p.blank_frame_floor
+    for frame in p.frames(start=first, stop=lo):
+        if floor is None or p._frame_level(frame) >= floor:
+            p._update_noise(frame)
+    return lo - first
+
+
+def _workers_that_fit(
+    dev: torch.device, n_devices: int, n_frames: int
+) -> tuple[int, int, int, int]:
+    # the smallest of the memory, two-cores-per-worker and frames-per-worker bounds
     by_cores = max(1, usable_cpus() // (2 * n_devices))
-    if dev.type != "cuda":
-        return 1, 1, by_cores
+    by_frames = max(1, n_frames // (MIN_FRAMES_PER_WORKER * n_devices))
+    if dev is None or dev.type != "cuda":
+        return 1, 1, by_cores, by_frames
     free, _ = torch.cuda.mem_get_info(dev)
     need = 2 * torch.cuda.max_memory_reserved(dev) + _WORKER_RESERVE
     by_memory = max(1, free // need)
-    return min(by_memory, by_cores), by_memory, by_cores
+    return min(by_memory, by_cores, by_frames), by_memory, by_cores, by_frames
 
 
 def _part_path(output: PathLike, rank: int) -> Path:
@@ -321,7 +349,9 @@ def run_block(
     device: Union[str, torch.device],
     cfg: BlockConfig,
     part_path: PathLike,
+    times: Optional[dict] = None,
 ) -> dict:
+    times = dict(times or {}, start=time.time())
     # cap threads before any torch work, or co-resident workers oversubscribe the CPU
     if cfg.threads is not None and cfg.threads > 0:
         torch.set_num_threads(cfg.threads)
@@ -333,15 +363,23 @@ def run_block(
     else:
         p = torch.load(cfg.calibration_file, map_location=dev, weights_only=False)
         p.device = p.indexer.device = dev
+    times["loaded"] = time.time()
 
     lo, hi = block_bounds(cfg.start, cfg.stop, rank, world_size)
     if not cfg.quiet:
         print(
             f"[rank {rank}/{world_size}] device={dev} frames [{lo}, {hi})", flush=True
         )
+    if cfg.calibration_file is not None and _warm_noise(p, lo, cfg):
+        times["warmed"] = time.time()
+
+    def timed(frames):
+        for frame in frames:
+            times.setdefault("frame", time.time())
+            yield frame
 
     stream = p.index_frame_stream(
-        p.frames(start=lo, stop=hi),
+        timed(p.frames(start=lo, stop=hi)),
         batch_size=cfg.batch_size,
         start_index=lo,
         recalibrate_every=cfg.recalibrate_every,
@@ -366,9 +404,10 @@ def run_block(
         offload_kwargs["calibrate_model_var"] = False
     else:
         offloader = DataOffloader
-    n_cellcal = 0
+    n_cellcal = len(p.cell_calibrations)
     with offloader(part_path, **offload_kwargs) as off:
         for result in stream:
+            times.setdefault("result", time.time())
             off.write(result)
             n += bool(result.crystals)
             while n_cellcal < len(p.cell_calibrations):
@@ -391,6 +430,7 @@ def run_block(
         "hits": stream.stats.hits,
         "indexed": n,
         "crystals": stream.stats.crystals,
+        "times": _startup(times, stream.stats.frames),
     }
     Path(f"{part_path}.stats.json").write_text(json.dumps(stats))
     if not cfg.quiet:
@@ -399,17 +439,62 @@ def run_block(
             f"{stats['hits']} hits, {n} indexed",
             flush=True,
         )
+        print(
+            f"[rank {rank}/{world_size}] start-up "
+            + ", ".join(f"{k} {v:.1f} s" for k, v in stats["times"].items()),
+            flush=True,
+        )
     return stats
 
 
-def _spawn_entry(
-    rank: int,
-    world_size: int,
-    devices: list[torch.device],
+def _startup(times: dict, frames: int) -> dict:
+    # seconds spent in each step from the spawn to the first result, then the rest
+    steps = (
+        ("imports", "spawned", "entered"),
+        ("cuda context", "entered", "context"),
+        ("waiting for calibration", "context", "go"),
+        ("calibration load", "start", "loaded"),
+        ("noise warm-up", "loaded", "warmed"),
+        ("first frame", "warmed" if "warmed" in times else "loaded", "frame"),
+        ("first result", "frame", "result"),
+    )
+    out = {k: times[b] - times[a] for k, a, b in steps if a in times and b in times}
+    end = time.time()
+    if "result" in times:
+        out[f"remaining {frames} frames"] = end - times["result"]
+    return out
+
+
+def _slot_entry(
+    slot: int,
+    slots: list[torch.device],
     cfg: BlockConfig,
     output: str,
+    go,
+    plan,
+    size,
+    threads,
+    spawned: float,
 ) -> None:
-    run_block(rank, world_size, devices[rank], cfg, _part_path(output, rank))
+    # set up while the parent calibrates, then take a rank or stand down
+    entered = time.time()
+    dev = slots[slot]
+    if dev.type == "cuda":
+        torch.cuda.set_device(dev)
+        torch.zeros(1, device=dev)
+    ready = time.time()
+    go.wait()
+    if plan[slot] < 0:
+        return
+    if threads.value > 0:
+        cfg.threads = threads.value
+    times = {
+        "spawned": spawned,
+        "entered": entered,
+        "context": ready,
+        "go": time.time(),
+    }
+    run_block(plan[slot], size.value, dev, cfg, _part_path(output, plan[slot]), times)
 
 
 def run_data_parallel(
@@ -451,10 +536,15 @@ def run_data_parallel(
     """Index a run across several devices of one node and merge the outputs.
 
     Calibration runs once, in the calling process on the first device, and is
-    saved beside the parts. Each device then runs in its own process, loads
-    that calibration, and indexes a contiguous block of frames. A device may be
-    listed more than once to run several workers on it. The parts are merged
-    into ``output`` in frame order. A single device runs inline.
+    saved beside the parts. Each worker updates the online noise model on the
+    500 frames before its block, which a single run would have seen there, and
+    so finds as many peaks at the start of its block. Each device runs
+    in its own process, started before the calibration, whose imports and CUDA
+    set-up overlap it. The process then loads the calibration and indexes a
+    contiguous block of frames, and prints the time each start-up step took. A
+    device may be listed more than once to run several workers on it. The
+    parts are merged into ``output`` in frame order. A single device runs
+    inline.
     Parameters not listed below take their meaning and default from
     :class:`Probixi`, :meth:`Probixi.calibrate`, and
     :meth:`Probixi.index_frame_stream`.
@@ -491,8 +581,9 @@ def run_data_parallel(
     workers_per_gpu : int or "auto", default 1
         Workers on each listed device. ``"auto"`` starts, on every CUDA device,
         as many as fit in the free memory left after calibration, taking twice
-        the calibration's peak memory plus 1 GiB per worker, and at most one
-        worker per two CPU cores. A CPU or MPS device keeps one worker.
+        the calibration's peak memory plus 1 GiB per worker, at most one worker
+        per two CPU cores, and at most one worker per 2000 frames. A CPU or MPS
+        device keeps one worker.
     keep_parts : bool, default False
         Keep the per-device parts after the merge.
     quiet : bool, default False
@@ -559,43 +650,78 @@ def run_data_parallel(
     calibration = Path(f"{output}.calibration.pt")
     calibration.unlink(missing_ok=True)
     cuda = dev_list[0].type == "cuda"
-    if world > 1 or auto:
-        # the worker thread count keeps CPU reductions in the order a rank would use
-        if cfg.threads is not None and cfg.threads > 0:
-            torch.set_num_threads(cfg.threads)
-        if cuda:
-            torch.cuda.set_device(dev_list[0])
-            torch.cuda.reset_peak_memory_stats(dev_list[0])
-        torch.save(_calibrated(dev_list[0], cfg), calibration)
-        if cuda:
-            torch.cuda.empty_cache()
+    shared = world > 1 or auto
+    # workers start now, so their imports and CUDA set-up overlap the calibration
+    bounds = _workers_that_fit(None, world, hi - lo)[2:]
+    slots = [d for d in dev_list for _ in range(min(bounds) if auto and cuda else 1)]
+    early = shared and len(slots) > 1
+    if early:
+        ctx = torch.multiprocessing.get_context("spawn")
+        go = ctx.Event()
+        plan = ctx.Array("i", [-1] * len(slots), lock=False)
+        size = ctx.Value("i", 0, lock=False)
+        threads = ctx.Value("i", 0, lock=False)
         cfg.calibration_file = str(calibration)
-    if auto:
-        n, by_memory, by_cores = _workers_that_fit(dev_list[0], world)
-        if not quiet:
-            print(
-                f"{n} worker(s) per device: free memory fits {by_memory}, "
-                f"{usable_cpus()} cores fit {by_cores}",
-                flush=True,
-            )
-        dev_list = [d for d in dev_list for _ in range(n)]
-        world = len(dev_list)
-        if given_threads is None:
-            cfg.threads = max(1, usable_cpus() // world)
-
-    part_paths = [_part_path(output, r) for r in range(world)]
-    for part in part_paths:  # drop stale parts from a previous run
-        _remove_part(part)
-    if world == 1:
-        # inline: no process overhead, and works for a single cpu/mps device
-        run_block(0, 1, dev_list[0], cfg, part_paths[0])
-    else:
-        spawn(
-            _spawn_entry,
-            args=(world, dev_list, cfg, str(output)),
-            nprocs=world,
-            join=True,
+        pool = spawn(
+            _slot_entry,
+            args=(slots, cfg, str(output), go, plan, size, threads, time.time()),
+            nprocs=len(slots),
+            join=False,
         )
+    try:
+        if shared:
+            # the worker thread count keeps CPU reductions in the order a rank would use
+            if cfg.threads is not None and cfg.threads > 0:
+                torch.set_num_threads(cfg.threads)
+            if cuda:
+                torch.cuda.set_device(dev_list[0])
+                torch.cuda.reset_peak_memory_stats(dev_list[0])
+            p = _calibrated(dev_list[0], cfg)
+            torch.save(p, calibration)
+            del p
+            if cuda:
+                torch.cuda.empty_cache()
+            cfg.calibration_file = str(calibration)
+        if auto:
+            n, by_memory, by_cores, by_frames = _workers_that_fit(
+                dev_list[0], world, hi - lo
+            )
+            if not quiet:
+                print(
+                    f"{n} worker(s) per device: free memory fits {by_memory}, "
+                    f"{usable_cpus()} cores fit {by_cores}, {hi - lo} frames fit "
+                    f"{by_frames} at {MIN_FRAMES_PER_WORKER} each",
+                    flush=True,
+                )
+            dev_list = [d for d in dev_list for _ in range(n)]
+            world = len(dev_list)
+            if given_threads is None:
+                cfg.threads = max(1, usable_cpus() // world)
+
+        part_paths = [_part_path(output, r) for r in range(world)]
+        for part in part_paths:  # drop stale parts from a previous run
+            _remove_part(part)
+        if early:
+            # the first slots of each device take the ranks, the rest stand down
+            seen: dict[str, int] = {}
+            for i, d in enumerate(slots):
+                k = seen.get(str(d), 0)
+                if k < dev_list.count(d):
+                    plan[i] = sum(1 for x in plan if x >= 0)
+                seen[str(d)] = k + 1
+            size.value, threads.value = world, cfg.threads or 0
+            go.set()
+            while not pool.join():
+                pass
+        else:
+            # inline: no process overhead, and works for a single cpu/mps device
+            run_block(0, 1, dev_list[0], cfg, part_paths[0])
+    except BaseException:
+        if early and not go.is_set():
+            go.set()
+            while not pool.join():
+                pass
+        raise
 
     merge = merge_dbs if cfg.db else merge_streams
     merge(part_paths, output)
