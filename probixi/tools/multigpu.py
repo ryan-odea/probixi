@@ -4,7 +4,7 @@ import json
 import os
 import time
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Optional, Sequence, Union
 
@@ -812,8 +812,12 @@ def run_block_from_env(cfg: BlockConfig, output: PathLike) -> dict:
 
     Notes
     -----
-    No rank merges the parts. Once every part exists on a shared filesystem,
-    merge them with :func:`merge_streams`, or with
+    Rank 0 calibrates once and saves the result beside the output as
+    ``<output>.calibration.<run>.pt``, named by the Slurm job and step or the
+    torchrun run ID. The other ranks wait for it, load it and warm their noise
+    model on the frames before their block. Without a run ID every rank
+    calibrates on its own. No rank merges the parts. Once every part exists on a
+    shared filesystem, merge them with :func:`merge_streams`, or with
     ``probixi.tools.multigpu.merge_dbs`` when ``cfg.db`` is set.
     """
     rank = _env_int("RANK", "SLURM_PROCID", default=0) or 0
@@ -824,4 +828,42 @@ def run_block_from_env(cfg: BlockConfig, output: PathLike) -> dict:
         if torch.cuda.is_available()
         else torch.device("cpu")
     )
-    return run_block(rank, world, device, cfg, _part_path(output, rank))
+    times = None
+    run = _run_id()
+    if world > 1 and run is not None and cfg.calibration_file is None:
+        shared = Path(f"{output}.calibration.{run}.pt")
+        times = {"context": time.time()}
+        if rank == 0:
+            # the thread count keeps CPU reductions in the order every rank uses
+            if cfg.threads is not None and cfg.threads > 0:
+                torch.set_num_threads(cfg.threads)
+            if device.type == "cuda":
+                torch.cuda.set_device(device)
+            partial = shared.with_name(shared.name + ".partial")
+            torch.save(_calibrated(device, cfg), partial)
+            partial.replace(shared)
+        else:
+            _wait_for(shared)
+        times["go"] = time.time()
+        cfg = replace(cfg, calibration_file=str(shared))
+    return run_block(rank, world, device, cfg, _part_path(output, rank), times)
+
+
+CALIBRATION_WAIT = 3600  # seconds a shard waits for rank 0 to save the calibration
+
+
+def _run_id() -> Optional[str]:
+    # one name per launch, so a later launch never loads an earlier calibration
+    job = os.environ.get("SLURM_JOB_ID")
+    if job is not None:
+        return f"{job}.{os.environ.get('SLURM_STEP_ID', '0')}"
+    run = os.environ.get("TORCHELASTIC_RUN_ID")
+    return None if run in (None, "", "none") else run
+
+
+def _wait_for(path: Path) -> None:
+    deadline = time.time() + CALIBRATION_WAIT
+    while not path.exists():
+        if time.time() > deadline:
+            raise TimeoutError(f"rank 0 saved no calibration at {path}")
+        time.sleep(1.0)

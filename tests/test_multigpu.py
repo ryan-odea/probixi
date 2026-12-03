@@ -348,6 +348,44 @@ def test_a_long_prefix_warms_on_runs_spread_over_it_weighted_as_the_whole(
     torch.testing.assert_close(w.pixel.var(), s.pixel.var())
 
 
+def test_shards_share_the_calibration_of_rank_0_and_warm_on_it(tmp_path, monkeypatch):
+    import dataclasses
+
+    from probixi.tools.multigpu import run_block_from_env
+
+    lst_path, geom_path = _synthetic_noise_run(tmp_path)
+    cfg = BlockConfig(
+        list_file=str(lst_path),
+        geometry_file=str(geom_path),
+        cell_file=str(CELL_FIXTURE),
+        start=0,
+        stop=8,
+        seed_frames=4,
+        batch_size=4,
+        threads=2,
+        quiet=True,
+        db=True,
+    )
+    out = tmp_path / "o.duckdb"
+    for k, v in (("SLURM_JOB_ID", "77"), ("SLURM_STEP_ID", "3"), ("SLURM_NTASKS", "2")):
+        monkeypatch.setenv(k, v)
+    for k in ("RANK", "WORLD_SIZE", "LOCAL_RANK"):
+        monkeypatch.delenv(k, raising=False)
+    for rank in (0, 1):
+        monkeypatch.setenv("SLURM_PROCID", str(rank))
+        monkeypatch.setenv("SLURM_LOCALID", str(rank))
+        run_block_from_env(cfg, out)
+    shared = tmp_path / "o.duckdb.calibration.77.3.pt"
+    assert shared.is_file()
+
+    whole = tmp_path / "whole.duckdb"
+    run_block(
+        0, 1, "cpu", dataclasses.replace(cfg, calibration_file=str(shared)), whole
+    )
+    assert _frames(tmp_path / "o.duckdb.rank0") == _frames(whole)[:4]
+    assert _frames(tmp_path / "o.duckdb.rank1") == _frames(whole)[4:]
+
+
 def _frames(path):
     import duckdb
 
