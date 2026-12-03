@@ -644,4 +644,24 @@ def test_zero_frames_are_dropped_from_the_seed_draw(tmp_path, geom_path, monkeyp
         lambda p, idx: draws.append(list(idx)) or source(p, idx),
     )
     px.calibrate(n_seed=len(frames) - 3, target_noise_peaks=5.0)
-    assert sorted(draws[0]) == list(range(3, len(frames)))
+    # the first source holds every candidate, the seed takes the frames it read
+    assert sorted(draws[1]) == list(range(3, len(frames)))
+
+
+def test_a_seed_subset_reads_only_the_frames_its_pool_did_not_keep():
+    import probixi.probixi as pipeline
+
+    reads = []
+
+    class Reader:
+        dtype = torch.float32
+
+        def _frames_at(self, idx):
+            reads.append(list(idx))
+            yield from (torch.full((2, 2), float(i)) for i in idx)
+
+    pool = pipeline._FrameSource(Reader(), [1, 3, 5, 7])
+    pool._cache = {i: torch.full((2, 2), float(i)) for i in (1, 5)}
+    seed = pool.subset([1, 5, 7])
+    assert [float(f[0, 0]) for f in seed] == [1.0, 5.0, 7.0]
+    assert reads == [[7]]

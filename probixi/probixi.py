@@ -1151,7 +1151,8 @@ class Probixi:
             seed = seed_frames if isinstance(seed_frames, Sized) else list(seed_frames)
         elif self.seed_level_frac > 0.0:
             cand = self._sample_frame_indices(n_seed * _SEED_LEVEL_OVERSAMPLE)
-            levels = [self._frame_level(f) for f in self._frames_at(cand)]
+            pool = _FrameSource(self, cand)
+            levels = [self._frame_level(f) for f in pool]
             levels_at = dict(zip(cand, levels))
             floor = _blank_seed_floor(levels, self.seed_level_frac)
             keep = [i for i, lv in zip(cand, levels) if lv >= floor]
@@ -1164,7 +1165,8 @@ class Probixi:
                 )
                 keep = cand
             seed_indices = keep[:n_seed]
-            seed = _FrameSource(self, seed_indices)
+            seed = pool.subset(seed_indices)
+            del pool
         else:
             seed_indices = self._sample_frame_indices(n_seed)
             seed = _FrameSource(self, seed_indices)
@@ -1710,6 +1712,13 @@ class _FrameSource:
                 yield frame
         finally:
             fresh.close()
+
+    def subset(self, indices: Iterable[int]) -> "_FrameSource":
+        # a source over some of these frames that keeps the ones already read
+        out = _FrameSource(self._pipeline, indices)
+        out._cache = {i: self._cache[i] for i in out._indices if i in self._cache}
+        out._compact = self._compact
+        return out
 
     def _keep(self, index: int, frame: Tensor) -> None:
         if self._full or not isinstance(frame, Tensor) or frame.device.type != "cuda":
