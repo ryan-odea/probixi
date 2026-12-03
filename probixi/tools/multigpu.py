@@ -178,6 +178,7 @@ def merge_dbs(
     import duckdb
 
     from ..io import db as _db
+    from ..io.errmodel import calibrate_error_model
 
     out = Path(output_path)
     out.unlink(missing_ok=True)
@@ -205,6 +206,7 @@ def merge_dbs(
             finally:
                 conn.execute(f"DETACH {alias}")
         _db.calibrate_model_variance(conn)
+        calibrate_error_model(conn)
         conn.execute(_db._INDEXES)
         row = conn.execute("SELECT COUNT(*) FROM frames WHERE indexed").fetchone()
         n_indexed = row[0] if row else 0

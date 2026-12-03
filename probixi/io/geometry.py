@@ -197,28 +197,34 @@ def read_geometry(path: PathLike) -> Geometry:
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"Geometry file not found: {path}")
+    return parse_geometry(path.read_text(encoding="utf-8"))
 
+
+def parse_geometry(text: str) -> Geometry:
+    """Parse the text of a CrystFEL ``.geom`` file, as :func:`read_geometry` does.
+
+    The text is what ``geometry.geometry_file`` of a probixi database holds.
+    """
     parameters: dict = {}
     per_name: dict[str, dict] = {}
     flags: list[tuple[str, int]] = []
     panel_flags: dict[str, list[tuple[str, int]]] = {}
-    with path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.split(";", 1)[0].strip()
-            if not line or "=" not in line:
-                continue
-            key, value = (part.strip() for part in line.split("=", 1))
-            if "/" in key:
-                name, sub = key.split("/", 1)
-                per_name.setdefault(name, {})[sub] = _coerce(value)
-                # A panel inherits the top-level flags that precede its first line
-                found = panel_flags.setdefault(name, list(flags))
-            else:
-                sub = key
-                parameters[key] = _coerce(value)
-                found = flags
-            if sub in FLAG_KEYS and (number := _flag_value(value)) is not None:
-                found.append((sub, number))
+    for line in text.splitlines():
+        line = line.split(";", 1)[0].strip()
+        if not line or "=" not in line:
+            continue
+        key, value = (part.strip() for part in line.split("=", 1))
+        if "/" in key:
+            name, sub = key.split("/", 1)
+            per_name.setdefault(name, {})[sub] = _coerce(value)
+            # A panel inherits the top-level flags that precede its first line
+            found = panel_flags.setdefault(name, list(flags))
+        else:
+            sub = key
+            parameters[key] = _coerce(value)
+            found = flags
+        if sub in FLAG_KEYS and (number := _flag_value(value)) is not None:
+            found.append((sub, number))
 
     panels: dict[str, dict] = {}
     bad_regions: list[BadRegion] = []
