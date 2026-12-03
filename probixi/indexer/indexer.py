@@ -23,7 +23,7 @@ from .integrate import (
 )
 from .lattice import B_to_cell, cell_to_B
 from .predict import detector_q_max, predict_reflections
-from .refine import RefineResult, refine_cells, refine_multiframe_known_B
+from .refine import refine_cells, refine_multiframe_known_B
 from .rocking import estimate_mosaicity
 from .seed import sphere_seed_candidates
 
@@ -874,30 +874,6 @@ class Indexer:
             top_k=top_k,
             weights=weights,
         )
-
-    def _build_indexing_result(
-        self,
-        result: RefineResult,
-        frame_index: int,
-        n_peaks: int,
-        positions: Tensor,
-        intensities: Optional[Tensor] = None,
-        sigmas: Optional[Tensor] = None,
-        q: Optional[Tensor] = None,
-        peak_nmask: Optional[Tensor] = None,
-    ) -> Optional[IndexResult]:
-        # Pick the best refined candidate whose cell matches the target, or None.
-        frame = dict(
-            result=result,
-            frame_index=frame_index,
-            n_peaks=n_peaks,
-            positions=positions,
-            intensities=intensities,
-            sigmas=sigmas,
-            q=q,
-            peak_nmask=peak_nmask,
-        )
-        return self._build_indexing_results([frame])[0]
 
     def _build_indexing_results(
         self, frames: list[dict]

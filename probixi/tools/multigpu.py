@@ -523,17 +523,26 @@ def _put(path: Path, state: dict) -> None:
     partial.replace(path)
 
 
-def _take(path: Path, ready) -> dict:
+def _poll(look, path: Path, every: float = 0.01):
+    # what look finds at path, asked again until it finds something
     deadline = time.time() + CALIBRATION_WAIT
     while time.time() < deadline:
+        found = look()
+        if found is not None:
+            return found
+        time.sleep(every)
+    raise TimeoutError(f"nothing usable arrived at {path}")
+
+
+def _take(path: Path, ready) -> dict:
+    def look() -> Optional[dict]:
         try:
             state = json.loads(path.read_text())
         except FileNotFoundError:
-            state = None
-        if state is not None and ready(state):
-            return state
-        time.sleep(0.01)
-    raise TimeoutError(f"no answer at {path}")
+            return None
+        return state if ready(state) else None
+
+    return _poll(look, path)
 
 
 class _CellPool:
@@ -1004,7 +1013,7 @@ def run_block_from_env(cfg: BlockConfig, output: PathLike) -> dict:
             torch.save(_calibrated(device, cfg), partial)
             partial.replace(shared)
         else:
-            _wait_for(shared)
+            _poll(lambda: shared.exists() or None, shared, every=1.0)
         times["go"] = time.time()
         cfg = replace(cfg, calibration_file=str(shared))
     return run_block(rank, world, device, cfg, _part_path(output, rank), times)
@@ -1020,11 +1029,3 @@ def _run_id() -> Optional[str]:
         return f"{job}.{os.environ.get('SLURM_STEP_ID', '0')}"
     run = os.environ.get("TORCHELASTIC_RUN_ID")
     return None if run in (None, "", "none") else run
-
-
-def _wait_for(path: Path) -> None:
-    deadline = time.time() + CALIBRATION_WAIT
-    while not path.exists():
-        if time.time() > deadline:
-            raise TimeoutError(f"rank 0 saved nothing at {path}")
-        time.sleep(1.0)
