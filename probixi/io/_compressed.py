@@ -1,8 +1,8 @@
 import os
 import queue
 import struct
-import warnings
 import threading
+import warnings
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
