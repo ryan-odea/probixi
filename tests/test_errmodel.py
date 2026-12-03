@@ -167,7 +167,7 @@ def test_calibrate_error_model_recovers_the_planted_factors(tmp_path):
             * np.where(near, edge["free_ss", 3.0], 1.0)
         )
         np.testing.assert_allclose(got["err_a"], expect, rtol=1e-6)
-        assert set(got["err_b"]) == {1.8}
+        assert set(got["err_b"]) == {np.float32(1.8)}
         assert "err_c" not in {
             r[0] for r in conn.execute("DESCRIBE reflections").fetchall()
         }
@@ -231,7 +231,8 @@ def test_recalibrate_model_variance_refits_the_error_model(tmp_path):
         ).fetchnumpy()["err_a"]
         conn.execute("UPDATE error_model_cells SET factor = 9.0")
         recalibrate_model_variance(conn)
-        assert conn.execute("SELECT signal_gain FROM error_model").fetchone() == (1.8,)
+        gain = conn.execute("SELECT signal_gain FROM error_model").fetchone()[0]
+        assert gain == np.float32(1.8)
         after = conn.execute(
             "SELECT err_a FROM reflections ORDER BY rowid"
         ).fetchnumpy()["err_a"]

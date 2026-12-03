@@ -74,8 +74,8 @@ def edge_kinds(conn, gap: int = SHARED_GAP) -> dict[tuple[str, str], str]:
             fs, ss = parse_axis_vector(d.get("fs")), parse_axis_vector(d.get("ss"))
             if fs and ss:
                 lab[str(name)] = (
-                    np.array([float(d["corner_x"]), float(d["corner_y"])]),
-                    np.array([fs, ss]).T,
+                    np.array([d["corner_x"], d["corner_y"]], dtype=np.float32),
+                    np.array([fs, ss], dtype=np.float32).T,
                     int(d["max_fs"]) - int(d["min_fs"]) + 1,
                     int(d["max_ss"]) - int(d["min_ss"]) + 1,
                 )
@@ -103,14 +103,14 @@ def edge_kinds(conn, gap: int = SHARED_GAP) -> dict[tuple[str, str], str]:
                 continue
             corner, m, w, h = lab[name]
             hits = 0
-            for t in np.linspace(0.1, 0.9, 5):
+            for t in np.linspace(0.1, 0.9, 5, dtype=np.float32):
                 u, v = {
                     "min_ss": (t * (w - 1), -gap),
                     "max_ss": (t * (w - 1), h - 1 + gap),
                     "min_fs": (-gap, t * (h - 1)),
                     "max_fs": (w - 1 + gap, t * (h - 1)),
                 }[side]
-                hits += covered(corner + m @ np.array([u, v]), name)
+                hits += covered(corner + m @ np.array([u, v], dtype=np.float32), name)
             out[name, side] = f"{'shared' if hits >= 3 else 'free'}_{axis}"
     return out
 
@@ -178,7 +178,7 @@ def _fit(im, v0, n_pix, kind, band):
 def _factors(fit, n_pix, kind, band):
     pooled, disk, edge = fit
     sizes, inv = np.unique(n_pix, return_inverse=True)
-    out = np.array([disk.get(int(n), (pooled,))[0] for n in sizes])[inv]
+    out = np.array([disk.get(int(n), (pooled,))[0] for n in sizes], np.float32)[inv]
     for (k, b), (f, _) in edge.items():
         out[(kind == k) & (band == b)] *= f
     return out
@@ -190,17 +190,17 @@ def _score(im, bg, var, gain):
     n = (im + bg) / gain
     vph = var / gain**2
     pos = lam > 0
-    nn = np.clip(n, 1e-12, None)
+    safe = np.where(pos, lam, 1.0)
+    # n log(n / lam) - (n - lam) through log1p, which float32 carries when n is near lam
+    d = np.clip((n - lam) / safe, -1.0 + 1e-6, None)
     dev = np.where(
         pos,
-        2.0
-        * (np.where(n > 0, nn * np.log(nn / np.where(pos, lam, 1.0)), 0.0) - (n - lam)),
+        2.0 * np.where(n > 0, safe * ((1.0 + d) * np.log1p(d) - d), lam - n),
         0.0,
     )
     r = np.where(
         pos,
-        np.sign(n - lam)
-        * np.sqrt(np.clip(dev, 0.0, None) * np.where(pos, lam, 1.0) / vph),
+        np.sign(n - lam) * np.sqrt(np.clip(dev, 0.0, None) * safe / vph),
         (n - lam) / np.sqrt(vph),
     )
     out = {
@@ -279,9 +279,10 @@ def calibrate_error_model(
         ref = conn.execute(
             f"""
             SELECT im, bg, v0, n_pix, kind, band, half FROM (
-                SELECT r.intensity + r.n_pixels * r.background - r.background_model AS im,
-                       r.background_model AS bg,
-                       r.background_model_var * ? / r.n_pixels AS v0,
+                SELECT (r.intensity + r.n_pixels * r.background
+                        - r.background_model)::FLOAT AS im,
+                       r.background_model::FLOAT AS bg,
+                       (r.background_model_var * ? / r.n_pixels)::FLOAT AS v0,
                        r.n_pixels AS n_pix, coalesce(x.kind, '') AS kind,
                        coalesce(x.band, -1) AS band, hash(r.frame_id) % 2 AS half
                 FROM reflections r JOIN crystals c USING (crystal_id)
@@ -298,7 +299,7 @@ def calibrate_error_model(
         ).fetchnumpy()
         if ref["im"].size >= 2 * MODEL_VAR_MIN_OBS:
             break
-    im, bg, v0 = (np.asarray(ref[k], dtype=np.float64) for k in ("im", "bg", "v0"))
+    im, bg, v0 = (np.asarray(ref[k], dtype=np.float32) for k in ("im", "bg", "v0"))
     n_pix, band, half = (
         np.asarray(ref[k]).astype(np.int64) for k in ("n_pix", "band", "half")
     )
@@ -333,7 +334,7 @@ def calibrate_error_model(
 
     conn.execute(
         "CREATE OR REPLACE TABLE error_model_cells (term VARCHAR, n_pixels INTEGER, "
-        "edge_kind VARCHAR, d_lo DOUBLE, d_hi DOUBLE, factor DOUBLE, n_ref BIGINT)"
+        "edge_kind VARCHAR, d_lo FLOAT, d_hi FLOAT, factor FLOAT, n_ref BIGINT)"
     )
     rows = [("pooled", None, None, None, None, pooled, int((band < 0).sum()))]
     rows += [("disk", n, None, None, None, k, m) for n, (k, m) in sorted(disk.items())]
@@ -344,7 +345,7 @@ def calibrate_error_model(
     conn.executemany("INSERT INTO error_model_cells VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
 
     for col in ("err_a", "err_b"):
-        conn.execute(f"ALTER TABLE reflections ADD COLUMN IF NOT EXISTS {col} DOUBLE")
+        conn.execute(f"ALTER TABLE reflections ADD COLUMN IF NOT EXISTS {col} FLOAT")
     conn.execute(f"""
         UPDATE reflections SET
             err_a = CASE WHEN reflections.n_pixels > 0 AND reflections.background_model_var >= 0
@@ -395,13 +396,13 @@ CREATE OR REPLACE TABLE error_model (
     family             VARCHAR,
     y                  VARCHAR,
     base               VARCHAR,
-    signal_gain        DOUBLE,
+    signal_gain        FLOAT,
     signal_gain_source VARCHAR,
     ref                VARCHAR,
-    alpha              DOUBLE,
-    offset_nm_inv      DOUBLE,
+    alpha              FLOAT,
+    offset_nm_inv      FLOAT,
     n_ref              BIGINT,
-    shared_gap_px      DOUBLE,
+    shared_gap_px      FLOAT,
     edge_kinds         VARCHAR,
     heldout            VARCHAR,
     probixi_version    VARCHAR
