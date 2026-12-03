@@ -44,6 +44,11 @@ class H5Info:
         ``photon_energy = /%/...`` path, or from a dataset that holds one entry
         per frame of a stacked file. An entry that is not finite marks an event
         without a reading; it takes the wavelength of the geometry.
+    saved : list[int], optional
+        Events that hold data, when some of a chunked stack were never written
+        or were written as compressed frames of zeros, as when a detector keeps
+        only hits. ``None`` when every event holds data or the storage cannot
+        tell.
     """
 
     filename: str
@@ -55,6 +60,7 @@ class H5Info:
     source_n_frames: Optional[int] = None
     events: Optional[list[str]] = None
     photon_energy_eV: Optional[list[float]] = None
+    saved: Optional[list[int]] = None
 
 
 @dataclass
@@ -128,6 +134,38 @@ def scan_cbf(path: PathLike) -> CbfInfo:
     )
 
 
+def _saved_events(d: h5py.Dataset) -> Optional[list[int]]:
+    # Events that hold data or None when all do or the chunking cannot tell
+    if d.is_virtual or d.chunks is None or d.ndim != 3 or d.chunks[0] != 1:
+        return None
+    per_event = 1
+    for size, chunk in zip(d.shape[1:], d.chunks[1:]):
+        per_event *= -(-size // chunk)
+    chunks: list = []
+    d.id.chunk_iter(chunks.append)
+    blank = _blank_events(d, chunks) if per_event == 1 else set()
+    if len(chunks) == d.shape[0] * per_event and not blank:
+        return None
+    return sorted({c.chunk_offset[0] for c in chunks} - blank)
+
+
+def _blank_events(d: h5py.Dataset, chunks: list) -> set[int]:
+    # Events stored as compressed frames of zeros as when a detector blanks misses
+    if not chunks:
+        return set()
+    small = min(chunks, key=lambda c: c.size)
+    if small.size * 16 > d.dtype.itemsize * d.shape[1] * d.shape[2]:
+        return set()
+    if d[small.chunk_offset[0]].any():
+        return set()
+    ref = d.id.read_direct_chunk(small.chunk_offset)
+    return {
+        c.chunk_offset[0]
+        for c in chunks
+        if c.size == small.size and d.id.read_direct_chunk(c.chunk_offset) == ref
+    }
+
+
 def scan_h5(path: PathLike, geometry: Optional[Geometry] = None) -> H5Info:
     """Locate the frames of one HDF5 file by the geometry's ``data`` and ``dimN``.
 
@@ -138,12 +176,14 @@ def scan_h5(path: PathLike, geometry: Optional[Geometry] = None) -> H5Info:
     if layout is None or layout.data_path is None:
         with h5py.File(path, "r") as f:
             dataset_path, shape = _find_frame_dataset(f)
+            saved = _saved_events(f[dataset_path])
         return H5Info(
             filename=str(path),
             dataset=dataset_path,
             n_frames=int(shape[0]),
             frame_shape=tuple(shape[1:]),
             placements=None,
+            saved=saved,
         )
 
     assert geometry is not None  # layout is non-None, so geometry was too
@@ -156,6 +196,7 @@ def scan_h5(path: PathLike, geometry: Optional[Geometry] = None) -> H5Info:
                 f"data path {layout.data_path!r} is not a dataset in {path}"
             )
         raw_shape = tuple(int(s) for s in node.shape)
+        saved = _saved_events(node)
 
     needs_assembly = (
         bool(layout.fixed)
@@ -170,6 +211,7 @@ def scan_h5(path: PathLike, geometry: Optional[Geometry] = None) -> H5Info:
             frame_shape=(int(raw_shape[1]), int(raw_shape[2])),
             placements=None,
             photon_energy_eV=_stack_energies(path, geometry, int(raw_shape[0])),
+            saved=saved,
         )
 
     placements = build_placements(geometry)
@@ -182,6 +224,7 @@ def scan_h5(path: PathLike, geometry: Optional[Geometry] = None) -> H5Info:
                 frame_shape=(int(raw_shape[1]), int(raw_shape[2])),
                 placements=None,
                 photon_energy_eV=_stack_energies(path, geometry, int(raw_shape[0])),
+                saved=saved,
             )
         raise ValueError(f"could not derive panel layout for {path}")
     n_frames = int(raw_shape[layout.event_axis]) if layout.event_axis is not None else 1
