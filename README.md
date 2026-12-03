@@ -23,11 +23,7 @@ experimental](https://img.shields.io/badge/lifecycle-experimental-orange.svg)](h
 pip install probixi
 ```
 
-On Linux with CUDA, the `gpu` extra adds the Triton kernels and nvCOMP decompression. Without it, `probixi` runs its reference implementations on the same device.
-
-```bash
-pip install "probixi[gpu]"
-```
+On Linux, the install includes Triton and nvCOMP, and `probixi` runs its Triton kernels and nvCOMP decompression on CUDA devices. On other platforms and devices it runs its reference implementations.
 
 The development version:
 
@@ -159,7 +155,8 @@ with PeakOffloader(
   - numpy
   - pillow
   - torch
-- optional (`gpu`): triton >= 3.5, nvidia-libnvcomp-cu12
+  - triton >= 3.5 (Linux)
+  - nvidia-libnvcomp-cu12 (Linux)
 
 ## Contributing
 

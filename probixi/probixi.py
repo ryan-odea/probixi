@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import random
+import re
 import threading
 import warnings
 from collections.abc import Sized
@@ -9,11 +10,12 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import chain, islice
 from pathlib import Path
-from typing import Iterable, Iterator, Literal, Optional, Union
+from typing import Iterable, Iterator, Literal, Optional, Sequence, Union
 
 import torch
 from torch import Tensor
 
+from ._version import __version__
 from .indexer import (
     CellMatchConfig,
     FrameIndexResult,
@@ -44,7 +46,7 @@ from .io import (
 )
 from .io.cell import median_cell
 from .io.geometry import EV_ANGSTROM
-from .kernels import Engine, use_engine
+from .kernels import Engine, _engine, use_engine
 from .peakfinding import PeakFinder, PeakStream
 from .peakfinding.noise import (
     CalibrationResult,
@@ -55,10 +57,9 @@ from .peakfinding.noise import (
     background_fluctuation_ratio,
     calibrate_noise,
     calibrate_threshold,
-    fit_eigen_background,
     fit_photon_transfer,
 )
-from .peakfinding.noise.model import value_ok
+from .peakfinding.noise.model import flag_regions, value_ok
 
 PathLike = Union[str, Path]
 
@@ -91,16 +92,18 @@ _CLEN_MIN_SHIFT = 1e-3  # a camera-length re-fit must exceed 0.1% (relative)
 _CLEN_MIN_Z = 5.0  # and five standard errors
 _CLEN_MAX_RESIDUAL_PX = 6.0  # radial residual beyond which a peak is an outlier
 _CLEN_MAX_ROUNDS = 3
+_FRAME_CACHE_RESERVE = 0.25  # device memory fraction seed frames leave free
 
 
 # --- BEGIN GENERATED CITATION ---
 _CITATION = r"""
-@software{odea_probixi,
-  author  = {O'Dea, Ryan and Kepa, Michal and Weinert, Tobias},
-  title   = {{probixi}: Self-Calibrating Probabilistic Peak Finding for Serial X-Ray Crystallographic Data},
-  version = {0.10.2},
-  year    = {2026},
-  url     = {https://github.com/ryan-odea/probixi}
+@inproceedings{o'dea2026probixi,
+  title     = {{PROBIXI} - Self-Calibrating ({PROB})ab(I)listic Peak Detection for Serial (X)-Ray Crystallograph(I)c Data},
+  author    = {Ryan O'Dea and Michal Kepa and Tobias Weinert},
+  booktitle = {AI for Accelerated Materials Design - NeurIPS 2026},
+  year      = {2026},
+  version   = {0.10.4},
+  url       = {https://openreview.net/forum?id=5UuCD5Qy54}
 }
 """
 # --- END GENERATED CITATION ---
@@ -150,7 +153,7 @@ def citation(timeout: float = 3.0) -> str:
     Returns
     -------
     str
-        The BibTeX entry, newline-terminated.
+        The BibTeX entry with the installed version, newline-terminated.
     """
     # urlopen's timeout applies per address tried; the daemon thread caps the total
     fetched: list[str] = []
@@ -168,6 +171,11 @@ def citation(timeout: float = 3.0) -> str:
     worker.start()
     worker.join(timeout)
     text = fetched[0] if fetched and fetched[0].strip() else _CITATION
+    text = re.sub(
+        r"(?m)^(\s*version\s*=\s*\{)[^}]*(\})",
+        lambda m: m.group(1) + __version__ + m.group(2),
+        text,
+    )
     entry = text.strip() + "\n"
     print(entry, end="")
     return entry
@@ -265,6 +273,12 @@ class Probixi:
         Relative edge shift above which a re-centring warns.
     cell_calibrate_alpha : float, default 1e-3
         Largest enrichment chance probability of a lattice whose cell is pooled.
+    accelerated_calibration : bool, default True
+        Run the calibration fits and seed indexing on the caller's backend, as
+        the stream does. Under the default ``AUTO`` engine this is Triton where
+        it is installed and the inputs are on CUDA, and the reference kernels
+        elsewhere. False runs the reference kernels, whose calibration is
+        reproducible bit for bit.
     seed, refine, cell_match, integrate : optional
         Indexer configurations; None takes each class's defaults.
     device : torch.device, optional
@@ -309,6 +323,7 @@ class Probixi:
     cell_calibrate_rounds: int = 2
     cell_calibrate_warn: float = 0.005
     cell_calibrate_alpha: float = 1e-3
+    accelerated_calibration: bool = True
     seed: Optional[SeedConfig] = None
     refine: Optional[RefineConfig] = None
     cell_match: Optional[CellMatchConfig] = None
@@ -342,6 +357,7 @@ class Probixi:
     _h5_mask: Optional[Tensor] = field(default=None, init=False, repr=False)
     _h5_mask_loaded: bool = field(default=False, init=False, repr=False)
     _beamstop_qmin: Optional[float] = field(default=None, init=False, repr=False)
+    _read_engine: Optional[Engine] = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.device = (
@@ -373,10 +389,13 @@ class Probixi:
 
         :meth:`calibrate` measures them from the radial profile of peaks on
         frames outside the seed set. None before calibration or with too few
-        peaks, in which case the indexer uses fixed radii.
+        peaks, in which case the indexer uses fixed radii. Radii given as
+        ``IntegrateConfig(radii=...)`` replace the measured ones.
         """
         if self.indexer is None:
             return None
+        if self.indexer.integrate.radii is not None:
+            return self.indexer._radii()
         return self.indexer._measured_radii
 
     @property
@@ -402,7 +421,10 @@ class Probixi:
 
         ``radii`` (disk, annulus_in, annulus_out) in pixels, ``adu_per_photon``,
         the local-background ``bg_annulus_pixels``, and the ``aperture`` rule, as
-        applied after :meth:`calibrate`. None without a cell.
+        applied after :meth:`calibrate`. ``shell_radii`` holds the per-shell disk
+        radii, or None before profile stacking and under
+        ``IntegrateConfig(shell_disk=False)``, where every reflection takes
+        ``radii``. None without a cell.
         """
         if self.indexer is None:
             return None
@@ -411,6 +433,11 @@ class Probixi:
             adu_per_photon=self.indexer._adu_per_photon(),
             bg_annulus_pixels=self.indexer._bg_annulus_pixels,
             aperture=self.indexer._aperture(),
+            shell_radii=(
+                list(self.indexer._radius_by_q[1])
+                if self.indexer._radius_by_q and self.indexer.integrate.shell_disk
+                else None
+            ),
         )
 
     @property
@@ -447,7 +474,12 @@ class Probixi:
             cell=(
                 None
                 if cell is None
-                else (cell.a, cell.b, cell.c, cell.alpha, cell.beta, cell.gamma)
+                else (
+                    cell.a,
+                    cell.b,
+                    cell.c,
+                    *(math.degrees(x) for x in (cell.alpha, cell.beta, cell.gamma)),
+                )
             ),
         )
 
@@ -531,6 +563,7 @@ class Probixi:
         stop: Optional[int] = None,
         batch_size: int = 1,
         prefetch: int = 2,
+        indices: Optional[Sequence[int]] = None,
     ) -> Iterator[Tensor]:
         """Stream frames off disk as device tensors, prefetching reads.
 
@@ -542,6 +575,8 @@ class Probixi:
             Frames per yielded tensor.
         prefetch : int, default 2
             Batches a background thread reads ahead.
+        indices : sequence of int, optional
+            Absolute frame indices to read in this order instead of a range.
 
         Returns
         -------
@@ -557,6 +592,7 @@ class Probixi:
             dtype=self.dtype,
             batch_size=batch_size,
             prefetch=prefetch,
+            indices=indices,
         )
 
     def _sample_frame_indices(self, k: int, exclude: Iterable[int] = ()) -> list[int]:
@@ -565,15 +601,15 @@ class Probixi:
         return sorted(random.Random(self.random_seed).sample(pool, min(k, len(pool))))
 
     def _frames_at(self, indices: Iterable[int]) -> Iterator[Tensor]:
-        # Consecutive indices are read as one contiguous range.
+        # One reader over every index in order with contiguous runs read as ranges
         idx = list(indices)
-        i = 0
-        while i < len(idx):
-            j = i + 1
-            while j < len(idx) and idx[j] == idx[j - 1] + 1:
-                j += 1
-            yield from self.frames(start=idx[i], stop=idx[j - 1] + 1)
-            i = j
+        if not idx:
+            return
+        if idx == list(range(idx[0], idx[0] + len(idx))):
+            frames = self.frames(start=idx[0], stop=idx[-1] + 1)
+        else:
+            frames = self.frames(indices=idx)
+        yield from _read_with(frames, getattr(self, "_read_engine", None))
 
     def _resolve_frame_index(self, frame: Union[int, str, tuple]) -> int:
         # int -> absolute index; "file//event" or (file, event) -> cumulative index
@@ -722,13 +758,14 @@ class Probixi:
         )
 
     def _static_mask(self, frame: Tensor, frame_size: tuple[int, int]) -> Tensor:
-        # A priori bad: >= max_adu, flag_* values, panel edges, bad regions, stored mask
         mask = torch.ones(frame_size, dtype=torch.bool, device=frame.device)
         geom = self.loader.metadata.geometry
         max_adu = geom.parameters.get("max_adu") if geom else None
         if isinstance(max_adu, (int, float)):
             mask &= frame < float(max_adu)
-        mask &= value_ok(frame, self._value_flags())
+        mask &= value_ok(
+            frame, flag_regions(self._value_flags(), frame_size, mask.device)
+        )
         if geom is not None:
             _mask_panel_edges(mask, geom)
         for br in geom.bad_regions if geom else []:
@@ -915,18 +952,6 @@ class Probixi:
             )
             self.indexer._resolved_aperture = aperture
             self._aperture_diag = diag
-            # inputs to the aperture choice, kept for offline inspection
-            self._aperture_data = dict(
-                sums=torch.cat(sums).cpu(),
-                squares=torch.cat(sqs).cpu(),
-                counts=torch.cat(cnts).cpu(),
-                q=torch.cat(qs).cpu(),
-                nn_dist=torch.cat(nns).cpu(),
-                frame=torch.cat(frames).cpu(),
-                radii_snr=snr,
-                radii_flux=flux,
-                adu_per_photon=self.indexer._adu_per_photon(),
-            )
             return snr if aperture == "snr" else flux
         return radii_from_profile(profile, snr=aperture != "flux")
 
@@ -954,11 +979,7 @@ class Probixi:
         if self._noise is None:
             return None
         finder = self.finder
-        grow = (
-            finder.local_outer_radius
-            if finder.local_background
-            else int(math.ceil(3.0 * max(finder.mf_scales)))
-        )
+        grow = finder.local_outer_radius
         shadow = shadow_mask(
             self._noise.pixel.mean(),
             self._noise.rotational.mean(),
@@ -1034,8 +1055,8 @@ class Probixi:
         batch_size : int, default 15
             Frames folded in between snapshots.
         **kwargs
-            Forwarded to the noise model's diagnostics (``fps``, ``cmap``,
-            ``dpi``, ``max_radius``, ``figsize``).
+            Forwarded to the noise model's diagnostics (``fps``, ``dpi``,
+            ``max_radius``, ``figsize``).
 
         Returns
         -------
@@ -1059,12 +1080,10 @@ class Probixi:
             chain([first], it), path, batch_size=batch_size, **kwargs
         )
 
-    @use_engine(Engine.REFERENCE)
     def calibrate(
         self,
         n_seed: int = 32,
         seed_frames: Optional[Iterable[Tensor]] = None,
-        eigen_modes: int = 0,
         target_noise_peaks: Union[float, str, None] = "auto",
         threshold_opts: Optional[dict] = None,
         **opts,
@@ -1086,8 +1105,6 @@ class Probixi:
         seed_frames : iterable of torch.Tensor, optional
             Calibration frames replacing the random draw; a generator is copied
             into a list first.
-        eigen_modes : int, default 0
-            Low-rank background modes to fit; 0 fits none.
         target_noise_peaks : float, "auto" or None, default "auto"
             Noise budget: expected noise detections per signal-free frame;
             ``"auto"`` is 1.25 per million valid pixels. None keeps
@@ -1102,20 +1119,43 @@ class Probixi:
         CalibrationResult
             The applied noise calibration (``kappa``, ``prior_peak``,
             ``var_scale``, ...).
+
+        Notes
+        -----
+        The fits run on the caller's backend, or on the reference kernels when
+        ``accelerated_calibration`` is False. Frames are read with the caller's
+        backend, whose decoders are lossless.
         """
+        self._read_engine = _engine.get()
+        fits = self._read_engine if self.accelerated_calibration else Engine.REFERENCE
+        try:
+            with use_engine(fits):
+                return self._calibrate(
+                    n_seed, seed_frames, target_noise_peaks, threshold_opts, **opts
+                )
+        finally:
+            self._read_engine = None
+
+    def _calibrate(
+        self,
+        n_seed: int,
+        seed_frames: Optional[Iterable[Tensor]],
+        target_noise_peaks: Union[float, str, None],
+        threshold_opts: Optional[dict],
+        **opts,
+    ) -> CalibrationResult:
         seed_indices: list[int] = []
-        self.blank_seed_floor = None
-        self.n_blank_seeds_dropped = 0
+        levels_at: dict[int, float] = {}
         seed: Union[Sized, Iterable[Tensor]]
         if seed_frames is not None:
             seed = seed_frames if isinstance(seed_frames, Sized) else list(seed_frames)
         elif self.seed_level_frac > 0.0:
             cand = self._sample_frame_indices(n_seed * _SEED_LEVEL_OVERSAMPLE)
-            levels = [self._frame_level(f) for f in self._frames_at(cand)]
+            pool = _FrameSource(self, cand)
+            levels = [self._frame_level(f) for f in pool]
+            levels_at = dict(zip(cand, levels))
             floor = _blank_seed_floor(levels, self.seed_level_frac)
             keep = [i for i, lv in zip(cand, levels) if lv >= floor]
-            self.blank_seed_floor = floor
-            self.n_blank_seeds_dropped = len(cand) - len(keep)
             if len(keep) < max(4, n_seed // 4):
                 warnings.warn(
                     f"calibration: only {len(keep)} of {len(cand)} seed "
@@ -1124,9 +1164,9 @@ class Probixi:
                     stacklevel=2,
                 )
                 keep = cand
-                self.n_blank_seeds_dropped = 0
             seed_indices = keep[:n_seed]
-            seed = _FrameSource(self, seed_indices)
+            seed = pool.subset(seed_indices)
+            del pool
         else:
             seed_indices = self._sample_frame_indices(n_seed)
             seed = _FrameSource(self, seed_indices)
@@ -1141,13 +1181,17 @@ class Probixi:
             )
         self._calibration_options = dict(
             n_seed=n_seed,
-            eigen_modes=eigen_modes,
             target_noise_peaks=target_noise_peaks,
             threshold_opts=threshold_opts,
             **opts,
         )
         if self._level_ref is None and seed:
-            lv = sorted(self._frame_level(f) for f in seed)
+            # the candidate pass already measured every drawn seed frame
+            lv = sorted(
+                [levels_at[i] for i in seed_indices]
+                if seed_indices and all(i in levels_at for i in seed_indices)
+                else (self._frame_level(f) for f in seed)
+            )
             self._level_ref = lv[len(lv) // 2]
         self.fit_noise(seed)
         shadow = self._infer_shadow_mask()
@@ -1170,8 +1214,6 @@ class Probixi:
             self.finder.flux_variance = self.flux_variance
         if self.flux_variance:
             fit_photon_transfer(self.noise)
-        if eigen_modes > 0:
-            fit_eigen_background(self.noise, seed, n_modes=eigen_modes)
         if target_noise_peaks is not None:
             topts = dict(threshold_opts or {})
             topts.setdefault("flux_variance", self.flux_variance)
@@ -1185,7 +1227,7 @@ class Probixi:
                 finder=self.finder,
                 **topts,
             )
-        self._scale_ref = ScaleReference.from_noise_model(self.noise)
+        self._scale_ref = ScaleReference(self.noise)
         if self.indexer is not None and self.noise.gain is not None:
             self.indexer._measured_gain = self.noise.gain
         if self.indexer is not None:
@@ -1313,7 +1355,6 @@ class Probixi:
             offset = 0
             for item in frames:
                 self._ensure_built(item)
-                self.noise.record_drift = False
                 blank = (
                     update_noise
                     and floor is not None
@@ -1625,17 +1666,80 @@ def _beamstop_qmin_from_histogram(
     return float(edges[hi + 1])
 
 
+def _read_with(frames: Iterator[Tensor], engine: Optional[Engine]) -> Iterator[Tensor]:
+    # Run each read of the frame iterator under engine unless engine is None
+    if engine is None:
+        yield from frames
+        return
+    try:
+        while True:
+            with use_engine(engine):
+                try:
+                    item = next(frames)
+                except StopIteration:
+                    return
+            yield item
+    finally:
+        close = getattr(frames, "close", None)
+        if close is not None:
+            close()
+
+
 class _FrameSource:
-    # Each pass re-reads the frames from disk, so only one is resident at a time.
+    # Keeps first pass frames on the CUDA device while _FRAME_CACHE_RESERVE stays free
     def __init__(self, pipeline: Probixi, indices: Iterable[int]):
         self._pipeline = pipeline
         self._indices = list(indices)
+        self._cache: dict[int, Tensor] = {}
+        self._full = False
+        self._compact: Optional[bool] = None  # whether the first frame fit 16 bits
 
     def __len__(self) -> int:
         return len(self._indices)
 
     def __iter__(self) -> Iterator[Tensor]:
-        return self._pipeline._frames_at(self._indices)
+        missing = [i for i in self._indices if i not in self._cache]
+        fresh = self._pipeline._frames_at(missing)
+        dtype = self._pipeline.dtype
+        try:
+            for i in self._indices:
+                kept = self._cache.get(i)
+                if kept is not None:
+                    yield kept.to(dtype) if kept.dtype != dtype else kept.clone()
+                    continue
+                frame = next(fresh)
+                self._keep(i, frame)
+                yield frame
+        finally:
+            fresh.close()
+
+    def subset(self, indices: Iterable[int]) -> "_FrameSource":
+        # a source over some of these frames that keeps the ones already read
+        out = _FrameSource(self._pipeline, indices)
+        out._cache = {i: self._cache[i] for i in out._indices if i in self._cache}
+        out._compact = self._compact
+        return out
+
+    def _keep(self, index: int, frame: Tensor) -> None:
+        if self._full or not isinstance(frame, Tensor) or frame.device.type != "cuda":
+            return
+        free, total = torch.cuda.mem_get_info(frame.device)
+        if free - frame.nbytes < max(_FRAME_CACHE_RESERVE * total, 4 << 30):
+            self._full = True
+            return
+        kept = _exact_compact(frame) if self._compact is not False else frame.clone()
+        if self._compact is None:
+            self._compact = kept.dtype != frame.dtype
+        self._cache[index] = kept
+
+
+def _exact_compact(frame: Tensor) -> Tensor:
+    # An int16 or uint16 copy when it converts back exactly or else a clone
+    for dtype in (torch.uint16, torch.int16):
+        small = frame.to(dtype)
+        if torch.equal(small.to(frame.dtype), frame):
+            return small
+    return frame.clone()
 
 
 def camera_length_error(
@@ -1754,7 +1858,6 @@ def _panel_boxes(geom, frame_size: tuple[int, int]) -> Optional[list]:
 
 
 def _mask_panel_edges(mask: Tensor, geom) -> None:
-    # mask ``mask_edge_pixels`` pixels around the border of every panel
     n = geom.parameters.get("mask_edge_pixels")
     if not isinstance(n, (int, float)) or isinstance(n, bool):
         return

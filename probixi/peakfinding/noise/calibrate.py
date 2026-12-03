@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import math
 import warnings
+from collections import deque
 from collections.abc import Sized
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import islice
 from typing import Iterable, Optional
@@ -350,7 +352,6 @@ def flux_variance_floor(
     var0: Tensor,
     floor_coef: float = 0.15,
 ) -> Tensor:
-    # max(read_var + gain * level, floor_coef * var0, local_var), the first if fitted
     rv, g = noise_model.read_var, noise_model.gain
     floor = (float(floor_coef) * var0).clamp_min(1e-12)
     if rv is None or g is None:
@@ -472,8 +473,9 @@ def calibrate_threshold(
         which the mirrored tail still stands in for the positive one; above it
         the quietest ``quiet_quantile`` of frames are used instead.
     quiet_quantile : float
-        Fraction of frames with the lowest ``max(T)`` taken as quiet. Used only when
-        fewer than 4 frames pass the null cut and the mirrored tail ``-min_s T_s``
+        Fraction of frames with the lowest ``max(T)`` taken as quiet, at least 4
+        frames. Used only when fewer than 4 frames pass the null cut and either the
+        tail ratio exceeds ``tail_ratio_tol`` or the mirrored tail ``-min_s T_s``
         already meets the budget at the lowest grid value.
     mf_scales : tuple[float, ...]
         Gaussian template widths in pixels.
@@ -537,7 +539,6 @@ def calibrate_threshold(
     tgrid = torch.linspace(
         threshold_grid_min, threshold_grid_max, n_steps, device=device, dtype=dtype
     )
-    thr_list = tgrid.tolist()
 
     # keep max(T), a T subsample and the counts per frame; each T map is then freed
     t_max_per_frame: list[float] = []
@@ -547,55 +548,67 @@ def calibrate_threshold(
     per_frame_cap = max(1, body_subsample // n_frames)
 
     def blob_counts(T: Tensor) -> list[int]:
-        # per threshold: 3 x 3 local maxima above it, >= size_min of the 9 above too
+        # Count per threshold the maxima whose window keeps size_min values above it
         pooled = F.max_pool2d(T[None, None], kernel_size=3, stride=1, padding=1)
-        is_max = (T >= pooled[0, 0]) & mask
-        row: list[Tensor] = []
-        for thr in thr_list:
-            above = (T > thr) & mask
-            peaks = is_max & above
-            if size_min > 1:
-                local_size = 9.0 * F.avg_pool2d(
-                    above[None, None].to(dtype), kernel_size=3, stride=1, padding=1
-                )
-                peaks = peaks & (local_size[0, 0] >= float(size_min))
-            row.append(peaks.sum())
-        return torch.stack(row).tolist()
+        is_max = (T >= pooled[0, 0]) & mask & (T > tgrid[0])
+        rows, cols = torch.nonzero(is_max, as_tuple=True)
+        above = torch.where(mask & ~T.isnan(), T, float("-inf"))
+        padded = F.pad(above, (1, 1, 1, 1), value=float("-inf"))
+        window = torch.stack(
+            [padded[rows + dr, cols + dc] for dr in range(3) for dc in range(3)], dim=1
+        )
+        k = max(1, min(size_min, 9))
+        level = window.topk(k, dim=1).values[:, k - 1]
+        return (level[None, :] > tgrid[:, None]).sum(1).tolist()
 
     gen = torch.Generator(device="cpu").manual_seed(rng_seed)
-    for f in frames:
-        f = f.to(dtype=dtype, device=device)
-        lm, lv = local_mean_var(
-            f - mu,
-            mask,
-            local_inner_radius,
-            local_outer_radius,
-            clip_hi=LOCAL_BG_CLIP_K * var.sqrt(),
+    # A worker draws ahead in order since the draws depend only on the pixel count
+    n_body = int(mask.sum())
+    draws = ThreadPoolExecutor(max_workers=1)
+    pending = deque(
+        draws.submit(
+            lambda: torch.randperm(n_body, generator=gen, dtype=torch.int32)[
+                :per_frame_cap
+            ].long()
         )
-        mean_eff = mu + lm
-        if flux_variance:
-            var_eff = flux_variance_floor(
-                noise_model, mean_eff, lv, var, floor_coef=flux_var_floor
+        for _ in range(n_frames if n_body > per_frame_cap else 0)
+    )
+    try:
+        for f in frames:
+            f = f.to(dtype=dtype, device=device)
+            lm, lv = local_mean_var(
+                f - mu,
+                mask,
+                local_inner_radius,
+                local_outer_radius,
+                clip_hi=LOCAL_BG_CLIP_K * var.sqrt(),
             )
-        else:
-            var_eff = torch.maximum(var, lv)
-        z = torch.where(mask, (f - mean_eff) / var_eff.sqrt(), torch.zeros_like(f))
-        T: Optional[Tensor] = None
-        T_min: Optional[Tensor] = None
-        for k in kernels:
-            t = matched_filter_z(z, k, mask)
-            T = t if T is None else torch.maximum(T, t)
-            T_min = t if T_min is None else torch.minimum(T_min, t)
-        assert T is not None and T_min is not None
-        flat = T[mask]
-        t_max_per_frame.append(float(flat.max()))
-        if flat.numel() > per_frame_cap:
-            idx = torch.randperm(flat.numel(), generator=gen)[:per_frame_cap]
-            body_pieces.append(flat[idx.to(device)].cpu())
-        else:
-            body_pieces.append(flat.cpu())
-        counts.append(blob_counts(T))
-        mirrored.append(blob_counts(-T_min))
+            mean_eff = mu + lm
+            if flux_variance:
+                var_eff = flux_variance_floor(
+                    noise_model, mean_eff, lv, var, floor_coef=flux_var_floor
+                )
+            else:
+                var_eff = torch.maximum(var, lv)
+            z = torch.where(mask, (f - mean_eff) / var_eff.sqrt(), torch.zeros_like(f))
+            T: Optional[Tensor] = None
+            T_min: Optional[Tensor] = None
+            for k in kernels:
+                t = matched_filter_z(z, k, mask)
+                T = t if T is None else torch.maximum(T, t)
+                T_min = t if T_min is None else torch.minimum(T_min, t)
+            assert T is not None and T_min is not None
+            flat = T[mask]
+            t_max_per_frame.append(float(flat.max()))
+            if flat.numel() > per_frame_cap:
+                idx = pending.popleft().result()
+                body_pieces.append(flat[idx.to(device)].cpu())
+            else:
+                body_pieces.append(flat.cpu())
+            counts.append(blob_counts(T))
+            mirrored.append(blob_counts(-T_min))
+    finally:
+        draws.shutdown(cancel_futures=True)
 
     t_body = torch.cat(body_pieces)
     mu0, sigma0 = _empirical_null_central_matching(t_body)

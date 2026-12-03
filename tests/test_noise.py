@@ -253,8 +253,8 @@ def test_lab_radius_map_follows_panel_placement_not_array_index(tmp_path):
     R = _lab_radius_map(geom, (8, 4))
     assert R is not None and tuple(R.shape) == (8, 4)
 
-    # panel 0 pixel (0, 0) sits at lab (+10, -1.5)
-    assert float(R[0, 0]) == pytest.approx(math.hypot(10.0, 1.5), abs=1e-4)
+    # panel 0 pixel (0, 0) sits at lab (+10.5, -1.0)
+    assert float(R[0, 0]) == pytest.approx(math.hypot(10.5, 1.0), abs=1e-4)
     # mirror pairs: equal lab radius from array rows four apart
     for ss in range(4):
         for fs in range(4):
@@ -335,6 +335,27 @@ def test_value_flagged_pixels_stay_out_of_the_stats_and_the_peak_mask():
     assert not bool(res.valid_mask[20, 30]) and bool(res.valid_mask[20, 31])
 
 
+def test_grouped_value_flags_match_one_test_per_entry():
+    from probixi.peakfinding.noise.model import FLAG_TESTS, flag_regions, value_ok
+
+    shape = (40, 64)
+    panels = [
+        (slice(r, r + 20), slice(c, c + 16)) for r in (0, 20) for c in range(0, 64, 16)
+    ]
+    flags = [(r, c, "flag_morethan", 900) for r, c in panels]
+    flags += [(slice(5, 30), slice(10, 50), "flag_morethan", 500)]
+    flags += [(r, c, "flag_lessthan", -5) for r, c in panels[:3]]
+    flags += [(slice(0, 40), slice(0, 64), "flag_equal", 7)]
+    g = torch.Generator().manual_seed(3)
+    frames = torch.randint(-20, 1000, (2, *shape), generator=g).to(DTYPE)
+    frames[0, 3, 3], frames[1, 8, 20], frames[0, 30, 60] = float("nan"), 7.0, 7.0
+    ref = torch.ones_like(frames, dtype=torch.bool)
+    for rows, cols, key, value in flags:
+        ref[..., rows, cols] &= FLAG_TESTS[key](frames[..., rows, cols], value)
+    assert len(flag_regions(flags, shape)) == 4
+    assert torch.equal(value_ok(frames, flag_regions(flags, shape)), ref)
+
+
 def _poisson_frames(shape, n, lam=0.3, seed=0):
     g = torch.Generator().manual_seed(seed)
     return [
@@ -392,3 +413,17 @@ def test_warmup_masks_stuck_pixels_whose_variance_is_only_rounding():
         nm.update(f)
     assert not bool(nm.valid_mask[5, 7])
     assert bool(nm.valid_mask[9, 9]) and bool(nm.valid_mask[0, 0])
+
+
+def test_per_frame_prediction_follows_each_frame():
+    from probixi.peakfinding.peaks.peakfinder import PeakFinder
+
+    shape = (48, 48)
+    nm = NoiseModel(shape, mode="per_frame", dtype=DTYPE)
+    finder = PeakFinder(nm)
+    nm.update(torch.full(shape, 100.0, dtype=DTYPE))
+    first = finder._pred()["mean"].clone()
+    nm.update(torch.full(shape, 300.0, dtype=DTYPE))
+    second = finder._pred()["mean"]
+    assert float(first.mean()) == pytest.approx(100.0, rel=1e-4)
+    assert float(second.mean()) == pytest.approx(300.0, rel=1e-4)

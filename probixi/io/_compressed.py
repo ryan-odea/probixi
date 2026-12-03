@@ -2,17 +2,17 @@ import os
 import queue
 import struct
 import threading
+import warnings
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
-from itertools import islice
+from itertools import groupby, islice
 from pathlib import Path
 
 import h5py
 import numpy as np
 import torch
-from deflate import zlib_decompress
 
 from .assemble import assemble_batch
 
@@ -111,10 +111,7 @@ class Layout:
             self._zstd(raw)
             return [(0, len(raw), 0, size)], [], (0, byte_shuffle), None
         if fid == 32008 and self.codec is None:
-            # bitshuffle default block: 8192 B target, multiple of 8 elements, >= 128
-            block = (cd[3] if len(cd) > 3 else 0) or max(
-                128, (8192 // self.dtype.itemsize) // 8 * 8
-            )
+            block = (cd[3] if len(cd) > 3 else 0) or _bitshuffle_block(self.dtype)
             if len(raw) != size or block % 8:
                 raise ValueError("invalid uncompressed bitshuffle block")
             return [], [(0, 0, size)], (block * self.dtype.itemsize, 0), None
@@ -122,9 +119,15 @@ class Layout:
             raise ValueError("truncated HDF5 compressed header")
         # Header: big-endian u64 decoded size, u32 block bytes; each block u32 length
         n, block = struct.unpack_from(">QI", raw)
-        if n != size or block == 0:
-            raise ValueError("invalid HDF5 compressed size/block header")
         is_bit = fid == 32008
+        if is_bit and block == 0:
+            # bitshuffle decodes a zero block size as its default block
+            block = _bitshuffle_block(self.dtype) * self.dtype.itemsize
+        if n != size or block == 0:
+            raise ValueError(
+                f"invalid HDF5 compressed size/block header: {n} bytes in blocks "
+                f"of {block} for a {size}-byte frame"
+            )
         if is_bit and block % (8 * self.dtype.itemsize):
             raise ValueError("invalid bitshuffle block size")
         # bitshuffle stores the bytes past the last multiple of 8 elements verbatim
@@ -175,6 +178,11 @@ class Layout:
         # Frame header descriptor bits 0-1: dictionary ID, bit 2: content checksum
         if raw[4] & 7:
             raise Unsupported("Zstd dictionary/checksummed frame")
+
+
+def _bitshuffle_block(dtype):
+    # bitshuffle default block of 8192 bytes in elements rounded to 8 and at least 128
+    return max(128, (8192 // dtype.itemsize) // 8 * 8)
 
 
 def pack(chunks, parsed, decoder):
@@ -277,7 +285,42 @@ def _stage(d, start, end):
     return staged
 
 
-def _cpu_chunks(sources, layouts, fds):
+def _chunk_tables(sources, min_frames=4):
+    # Read the whole chunk index once for each dataset that many frames come from
+    counts, by_key = {}, {}
+    for source, _ in sources:
+        if source.ndim == 3 and not source.is_virtual:
+            key = (source.file.filename, source.name)
+            counts[key] = counts.get(key, 0) + 1
+            by_key[key] = source
+    tables = {}
+    for key, n in counts.items():
+        if n < min_frames:
+            continue
+        source = by_key[key]
+        table = {}
+        try:
+            source.id.chunk_iter(
+                lambda c: table.__setitem__(
+                    c.chunk_offset[0], (c.byte_offset, c.size, c.filter_mask)
+                )
+            )
+        except (AttributeError, RuntimeError, ValueError):
+            continue
+        tables[key] = table
+    return tables
+
+
+def _chunk_info(source, i, tables):
+    # Byte offset size and filter mask of the chunk that holds frame i
+    table = tables.get((source.file.filename, source.name)) if tables else None
+    if table is not None and i in table:
+        return table[i]
+    info = source.id.get_chunk_info_by_coord((i, 0, 0)[-source.ndim :])
+    return info.byte_offset, info.size, info.filter_mask
+
+
+def _cpu_chunks(sources, layouts, fds, tables=None):
     kinds = set(layouts.values())
     codecs = {k.codec for k in kinds}
     if "LZF" in codecs and len(kinds) > 1:
@@ -289,9 +332,9 @@ def _cpu_chunks(sources, layouts, fds):
     skipped, shuffled = (1 << len(layout.filters)) - 1, int(layout.filters[0][0] == 2)
     chunks = []
     for source, i in sources:
-        info = source.id.get_chunk_info_by_coord((i, 0, 0)[-source.ndim :])
-        raw = info.filter_mask == skipped and info.size == layout.frame_bytes
-        if info.size == 0 or (info.filter_mask and not raw):
+        offset, size, mask = _chunk_info(source, i, tables)
+        raw = mask == skipped and size == layout.frame_bytes
+        if size == 0 or (mask and not raw):
             raise Unsupported("unallocated or partially filtered chunk")
         name = source.file.filename
         if name not in fds:
@@ -299,9 +342,7 @@ def _cpu_chunks(sources, layouts, fds):
         codec = None if raw else layout.codec
         if codec == "LZF":
             raise Unsupported("LZF-compressed chunks are read by h5py")
-        chunks.append(
-            (fds[name], info.byte_offset, info.size, codec, (0, 0 if raw else shuffled))
-        )
+        chunks.append((fds[name], offset, size, codec, (0, 0 if raw else shuffled)))
     return replace(layout, codec=None), chunks
 
 
@@ -309,6 +350,8 @@ def _load(fd, offset, size, codec, out):
     if codec is None:
         n = os.preadv(fd, [out], offset)
     else:
+        from deflate import zlib_decompress
+
         out[:] = np.frombuffer(
             zlib_decompress(os.pread(fd, size, offset), len(out)), np.uint8
         )
@@ -317,136 +360,228 @@ def _load(fd, offset, size, codec, out):
         raise ValueError(f"chunk at byte {offset} holds {n} of {len(out)} bytes")
 
 
-def _load_batches(pool, chunks, size, stride, ahead=3):
-    def submit(batch):
-        host = torch.empty((len(batch), stride), dtype=torch.uint8, pin_memory=True)
-        out = host[:, :size].numpy()
-        return (
-            host,
-            batch,
-            [pool.submit(_load, *c[:4], out[k]) for k, c in enumerate(batch)],
-        )
-
-    batches = (chunks[i : i + 8] for i in range(0, len(chunks), 8))
-    pending = deque(submit(b) for b in islice(batches, ahead))
-    while pending:
-        host, batch, futures = pending.popleft()
-        for future in futures:
-            future.result()
-        pending.extend(submit(b) for b in islice(batches, 1))
-        n = len(batch)
-        copies = [(k * stride, k * stride, size) for k in range(n)]
-        empty = torch.empty((0, 4), dtype=torch.int64)
-        # Same payload as pack(): host bytes, block table, copies, shuffle, checksums
-        yield host.view(-1), empty, copies, [c[4] for c in batch], [None] * n
+def _raw_chunks(sources, layouts, fds, tables=None):
+    # File descriptor offset size and filter mask of each stored chunk of one layout
+    if len(set(layouts.values())) != 1:
+        raise Unsupported("mixed layouts in one selection")
+    chunks = []
+    for source, i in sources:
+        offset, size, mask = _chunk_info(source, i, tables)
+        if size == 0:
+            raise Unsupported("unallocated fill chunk")
+        name = source.file.filename
+        if name not in fds:
+            fds[name] = os.open(name, os.O_RDONLY)
+        chunks.append((fds[name], offset, size, mask))
+    return chunks
 
 
-def _read_batches(entries, chosen, lo, hi, strict, decoder_for):
-    # Producer thread: owns every HDF5 handle and pinned buffer, launches no kernels
-    with ExitStack() as stack:
-        opened, fds = {}, {}
-        pool = stack.enter_context(ThreadPoolExecutor(len(os.sched_getaffinity(0))))
-        stack.callback(lambda: [os.close(fd) for fd in fds.values()])
+def _pread(fd, offset, size):
+    raw = os.pread(fd, size, offset)
+    if len(raw) != size:
+        raise ValueError(f"chunk at byte {offset} holds {len(raw)} of {size} bytes")
+    return raw
 
-        def open_dataset(filename, name):
-            if filename not in opened:
-                opened[filename] = stack.enter_context(h5py.File(filename, "r"))
-            return opened[filename][name]
 
+class _Files(ExitStack):
+    # The HDF5 handles and descriptors that the reads of one file use
+    def __init__(self):
+        super().__init__()
+        self.files, self.datasets, self.fds = {}, {}, {}
+        self.callback(lambda: [os.close(fd) for fd in self.fds.values()])
+
+    def file(self, filename):
+        if filename not in self.files:
+            self.files[filename] = self.enter_context(h5py.File(filename, "r"))
+        return self.files[filename]
+
+    def dataset(self, filename, name):
+        if (filename, name) not in self.datasets:
+            self.datasets[filename, name] = self.file(filename)[name]
+        return self.datasets[filename, name]
+
+
+def _requested(entries, chosen, ranges):
+    # The entry and event span of every file that each requested range covers
+    for lo, hi in ranges:
         offset = 0
         for filename in chosen:
             info = entries[filename]
             first, last = max(0, lo - offset), min(info.n_frames, hi - offset)
             offset += info.n_frames
-            first += info.event_start
-            last += info.event_start
-            if first >= last:
-                continue
-            events = info.events
-            d = (
-                open_dataset(info.filename, info.dataset)
-                if info.placements is None and events is None
-                else None
-            )
-            try:
-                if events is not None:
-                    sources = [
-                        (open_dataset(info.filename, info.dataset.replace("%", n)), 0)
-                        for n in events[first:last]
+            if first < last:
+                yield info, first + info.event_start, last + info.event_start
+            if offset >= hi:
+                break
+
+
+def _h5py_batch(files, info, start, end):
+    if info.events is not None:
+        paths = [info.dataset.replace("%", n) for n in info.events[start:end]]
+        return np.stack([np.asarray(files.dataset(info.filename, p)) for p in paths])
+    if info.placements is not None:
+        return assemble_batch(
+            files.file(info.filename), start, end, info.placements, info.frame_shape
+        )
+    return _stage(files.dataset(info.filename, info.dataset), start, end)
+
+
+def _frame_reads(entries, chosen, ranges, strict, stack):
+    # One read per frame or per 8 h5py frames for each file followed by its close
+    for _, group in groupby(
+        _requested(entries, chosen, ranges), key=lambda s: s[0].filename
+    ):
+        group = list(group)
+        files = stack.enter_context(_Files())
+        try:
+            sources = []
+            for info, first, last in group:
+                if info.events is not None:
+                    sources += [
+                        (files.dataset(info.filename, info.dataset.replace("%", n)), 0)
+                        for n in info.events[first:last]
                     ]
-                elif d is None:
+                elif info.placements is not None:
                     raise Unsupported("detector assembly")
                 else:
-                    sources = _frame_sources(d, first, last, open_dataset)
-                layouts = {
-                    s.name + "@" + s.file.filename: Layout.read(s) for s, _ in sources
-                }
-                cpu = _cpu_chunks(sources, layouts, fds)
-            except Unsupported as exc:
+                    d = files.dataset(info.filename, info.dataset)
+                    sources += _frame_sources(d, first, last, files.dataset)
+            layouts = {}
+            for s, _ in sources:
+                key = s.name + "@" + s.file.filename
+                if key not in layouts:
+                    layouts[key] = Layout.read(s)
+            tables = _chunk_tables(sources)
+            inflated = _cpu_chunks(sources, layouts, files.fds, tables)
+            raw = (
+                None
+                if inflated is not None
+                else _raw_chunks(sources, layouts, files.fds, tables)
+            )
+        except Unsupported as exc:
+            if strict:
+                raise RuntimeError(str(exc)) from exc
+            for info, first, last in group:
+                for start in range(first, last, 8):
+                    end = min(start + 8, last)
+                    yield "h5py", None, (files, info, start, end)
+        else:
+            if inflated is not None:
+                layout, chunks = inflated
+                for chunk in chunks:
+                    yield "inflate", layout, chunk
+            else:
+                layout = next(iter(layouts.values()))
+                for source, chunk in zip(sources, raw):
+                    yield "raw", layout, (source, chunk)
+        yield "close", None, files
+
+
+def _batched(reads, n=8):
+    # Up to n consecutive reads of one kind and layout with the files they close
+    batch, closing = [], []
+    for kind, layout, read in reads:
+        if kind == "close":
+            closing.append(read)
+            continue
+        if batch and (
+            len(batch) == n or kind == "h5py" or (kind, layout) != batch[0][:2]
+        ):
+            yield batch, closing
+            batch, closing = [], []
+        batch.append((kind, layout, read))
+    if batch or closing:
+        yield batch, closing
+
+
+def _read_batches(entries, chosen, ranges, strict, decoder_for, ahead=3):
+    # Producer thread that owns the HDF5 handles and pinned buffers and reads ahead
+    with ExitStack() as stack:
+        pool = stack.enter_context(ThreadPoolExecutor(len(os.sched_getaffinity(0))))
+
+        def submit(batch):
+            reads, closing = batch
+            kind, layout = reads[0][:2] if reads else (None, None)
+            host = None
+            if kind == "raw":
+                futures = [pool.submit(_pread, *c[:3]) for _, _, (_, c) in reads]
+            elif kind == "inflate":
+                stride = decoder_for(layout).stride
+                host = torch.empty(
+                    (len(reads), stride), dtype=torch.uint8, pin_memory=True
+                )
+                out = host[:, : layout.frame_bytes].numpy()
+                futures = [
+                    pool.submit(_load, *c[:4], out[k])
+                    for k, (_, _, c) in enumerate(reads)
+                ]
+            else:
+                futures = []
+            return reads, closing, futures, host
+
+        def finish(reads, futures, host):
+            kind, layout = reads[0][:2]
+            if kind == "h5py":
+                return None, _h5py_batch(*reads[0][2])
+            if kind == "inflate":
+                for future in futures:
+                    future.result()
+                stride = decoder_for(layout).stride
+                n = len(reads)
+                copies = [
+                    (k * stride, k * stride, layout.frame_bytes) for k in range(n)
+                ]
+                empty = torch.empty((0, 4), dtype=torch.int64)
+                # Same payload that pack returns
+                return layout, (
+                    host.view(-1),
+                    empty,
+                    copies,
+                    [c[4] for _, _, c in reads],
+                    [None] * n,
+                )
+            raws = [(c[3], f.result()) for (_, _, (_, c)), f in zip(reads, futures)]
+            try:
+                parsed = [layout.blocks(r, mask) for mask, r in raws]
+                return layout, pack(raws, parsed, decoder_for(layout))
+            except (Unsupported, ValueError) as exc:
                 if strict:
                     raise RuntimeError(str(exc)) from exc
-                sources = cpu = None
-            if cpu is not None:
-                layout, chunks = cpu
-                stride = decoder_for(layout).stride
-                for payload in _load_batches(pool, chunks, layout.frame_bytes, stride):
-                    yield layout, payload
-                continue
-            for start in range(first, last, 8):
-                end = min(start + 8, last)
-                if sources is not None:
-                    selected = sources[start - first : end - first]
-                    layout = layouts[
-                        selected[0][0].name + "@" + selected[0][0].file.filename
-                    ]
-                    if all(
-                        layouts[s.name + "@" + s.file.filename] == layout
-                        for s, _ in selected
-                    ):
-                        raws, parsed = [], []
-                        try:
-                            for source, i in selected:
-                                coord = (i, 0, 0)[-source.ndim :]
-                                if source.id.get_chunk_info_by_coord(coord).size == 0:
-                                    raise Unsupported("unallocated fill chunk")
-                                raw = source.id.read_direct_chunk(coord)
-                                parsed.append(layout.blocks(raw[1], raw[0]))
-                                raws.append(raw)
-                        except Unsupported as exc:
-                            if strict:
-                                raise RuntimeError(str(exc)) from exc
-                        else:
-                            try:
-                                payload = pack(raws, parsed, decoder_for(layout))
-                            except Unsupported:
-                                if strict:
-                                    raise
-                            else:
-                                yield layout, payload
-                                continue
-                    elif strict:
-                        raise RuntimeError("mixed compression inside a decoding batch")
-                if d is not None:
-                    yield None, _stage(d, start, end)
-                elif events is not None:
-                    paths = [info.dataset.replace("%", n) for n in events[start:end]]
-                    yield None, np.stack(
-                        [np.asarray(open_dataset(info.filename, p)) for p in paths]
+                selected = [s for _, _, (s, _) in reads]
+                if isinstance(exc, ValueError):
+                    warnings.warn(
+                        f"{selected[0][0].file.filename}: the device decoder cannot "
+                        f"read this chunk ({exc}), so h5py decodes it",
+                        stacklevel=2,
                     )
-                else:
-                    f = opened.get(info.filename)
-                    if f is None:
-                        f = stack.enter_context(h5py.File(info.filename, "r"))
-                        opened[info.filename] = f
-                    yield None, assemble_batch(
-                        f, start, end, info.placements, info.frame_shape
-                    )
+                return None, np.stack(
+                    [np.asarray(s[i] if s.ndim == 3 else s[()]) for s, i in selected]
+                )
+
+        batches = _batched(_frame_reads(entries, chosen, ranges, strict, stack))
+        pending = deque(submit(b) for b in islice(batches, ahead))
+        while pending:
+            reads, closing, futures, host = pending.popleft()
+            pending.extend(submit(b) for b in islice(batches, 1))
+            if reads:
+                yield finish(reads, futures, host)
+            for files in closing:
+                files.close()
 
 
 def iter_gpu_frames(
-    loader, chosen, lo, hi, device, dtype, batch_size, prefetch, kernel, strict
+    loader,
+    chosen,
+    lo,
+    hi,
+    device,
+    dtype,
+    batch_size,
+    prefetch,
+    kernel,
+    strict,
+    ranges=None,
 ):
-    # Decoded frames are re-batched to batch_size in input order
     q, stop = queue.Queue(max(1, prefetch)), threading.Event()
     sentinel = object()
     decoders = {}
@@ -470,7 +605,11 @@ def iter_gpu_frames(
         try:
             torch.cuda.set_device(index)  # new threads default to device 0
             for item in _read_batches(
-                loader.metadata.files, chosen, lo, hi, strict, decoder_for
+                loader.metadata.files,
+                chosen,
+                [(lo, hi)] if ranges is None else ranges,
+                strict,
+                decoder_for,
             ):
                 if stop.is_set():
                     break

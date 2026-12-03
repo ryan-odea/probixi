@@ -38,7 +38,9 @@ The device defaults to `auto`, which picks CUDA, then Apple MPS, then CPU.
 | `--enrich-gate` | off | Drop lattices whose predicted spots land on signal no more often than chance. Recommended on strong data ([Strong diffraction](good_diffraction.md)). |
 | `--enrich-alpha` | 0.001 | Largest chance probability a lattice may have under `--enrich-gate`. |
 | `--aperture` | `auto` | Integration disk. `snr` maximises the background-limited signal-to-noise ratio, `flux` captures the whole spot, and `auto` keeps `snr` unless it biases intensities differently between crystals by more than the extra background noise of the `flux` disk. |
-| `--max-lattices` | 1 | Lattices to search per frame. Indexed peaks are removed between passes. |
+| `--disk` | `auto` | Signal disk across resolution. `shell` grows the disk with resolution for reflections integrated at their predicted position, and `fixed` integrates every reflection with one disk. `auto` is `shell` for a database and `fixed` for a stream, whose header states a single disk. |
+| `--int-radius` | calibrated | `R_DISK,R_IN,R_OUT` in pixels: disk, inner-annulus and outer-annulus radius, in place of the calibrated radii. It fixes the disk. Give every part of a split run the same radii. |
+| `--max-lattices` | `auto` | Lattices to search per frame. Indexed peaks are removed between passes. `auto` is 3 for a `.db` output and 1 otherwise. A database records the enrichment of every lattice, and TorchSX reads a second or third lattice of a frame only when its `enrich_p` is at most 1e-10. |
 | `--cell-calibrate` / `--no-cell-calibrate` | on | Re-centre the target cell on the median refined cell at calibration and at most twice more during the run. |
 | `--cell-calibrate-after` | 200 | Accepted lattices pooled before each re-centring during the run. |
 | `--no-refine-cell` | off | Hold every crystal at the target cell and refine the orientation only. |
@@ -51,12 +53,28 @@ The device defaults to `auto`, which picks CUDA, then Apple MPS, then CPU.
 | `--peaks-only` | Peakfinding only, with no cell. `-o` is then a directory of CXI peak files for `indexamajig --peaks=cxi`, or a DuckDB file. |
 | `--start`, `--stop` | Frame range, start inclusive and stop exclusive. |
 | `--device` | Torch device, for example `cuda`, `cuda:1`, `mps`, or `cpu`. |
-| `--gpus N`, `--devices` | Split the run into contiguous blocks across N GPUs, or an explicit device list, and merge the outputs in order. |
+| `--gpus N`, `--devices` | Split the run into contiguous blocks across N GPUs, or an explicit device list, and merge the outputs in order. Calibration runs once, and every worker starts from it. |
+| `--workers-per-gpu` | Workers on each device, `1` by default. `auto` starts as many as fit in the free GPU memory after calibration, at most one per two CPU cores and one per 2000 frames. The workers start while the calibration runs, and each first updates its noise model on the frames before its block, which a single run would have seen by then. A prefix of more than 500 frames is sampled in 20 runs of 25 frames spread across it, and the sample is weighted as the whole prefix. The workers re-centre the cell together. Every 32 frames each worker passes on the lattices it accepted, and all workers take the re-centred cell once 200 lattices are pooled, for two rounds or at most 1500 frames per worker. The workers meet at fixed frame counts, and a repeated run therefore gives the same result. The result differs slightly from that of a single run, which re-centres on the first lattices of the run alone. Several workers on one CUDA device need a CUDA MPS daemon, described below. |
 | `--threads-per-worker` | CPU threads per GPU worker. |
 | `--panel` | Panel name for peaks that fall outside every geometry panel. Default `0`. |
 | `--gif` | Write an animation of the noise model over the first `--seed-frames` frames of the run. |
 | `--render`, `--render-out` | Draw one frame (an index, `filename//event`, or `filename tag-N//`) with its peaks and predicted reflections. |
 | `-q`, `--quiet` | Suppress the progress line. |
+
+### Several workers on one GPU
+
+Processes that share a CUDA device take turns on it unless a CUDA Multi-Process Service (MPS) daemon runs. On one GH200, four workers processed 64 frames per second without the daemon and 116 with it, with identical results. `probixi` warns when workers share a device and it finds no daemon. Start the daemon before the run and stop it afterwards.
+
+```bash
+export CUDA_MPS_PIPE_DIRECTORY=/tmp/mps_$SLURM_JOB_ID/pipe
+export CUDA_MPS_LOG_DIRECTORY=/tmp/mps_$SLURM_JOB_ID/log
+mkdir -p "$CUDA_MPS_PIPE_DIRECTORY" "$CUDA_MPS_LOG_DIRECTORY"
+nvidia-cuda-mps-control -d
+probixi -i files.lst -g detector.geom -p sample.cell -o run.duckdb --device cuda --workers-per-gpu 7
+echo quit | nvidia-cuda-mps-control
+```
+
+Both directories belong on a disk of the node, because the control pipe is a socket. The daemon numbers the devices it was started with from 0. A daemon started with `CUDA_VISIBLE_DEVICES=2` serves that GPU as device 0, and `probixi` must then run with `CUDA_VISIBLE_DEVICES=0`. A daemon started without `CUDA_VISIBLE_DEVICES` keeps the numbering of the node.
 
 ## Run diagnostics
 

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import math
+import warnings
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Union
 
@@ -9,6 +12,8 @@ import duckdb
 import numpy as np
 import torch
 
+from .._compat import SCHEMA_VERSION, torchsx_mismatch
+from .._version import __version__
 from ..indexer.lattice import B_to_cell
 from .geometry import EV_ANGSTROM
 from .writer import (
@@ -39,15 +44,12 @@ _FRAME_COLUMNS = (
     "filename",
     "event",
     "indexed",
-    "serial",
     "n_peaks",
     "peak_resolution_nm_inv",
     "scale",
     "scale_sigma",
-    "num_reflections",
-    "adu_per_photon",
-    "event_name",
     "photon_energy_eV",
+    "rank",
 )
 _CRYSTAL_COLUMNS = (
     "crystal_id",
@@ -61,7 +63,6 @@ _CRYSTAL_COLUMNS = (
     "n_bright",
     "enrich_p",
     "diffraction_limit_nm_inv",
-    "num_reflections",
     "cell_a_A",
     "cell_b_A",
     "cell_c_A",
@@ -96,7 +97,6 @@ _REFLECTION_COLUMNS = (
     "n_pixels",
     "background_model",
     "background_model_var",
-    "n_pixels_total",
     "n_masked",
     "n_overlap",
 )
@@ -110,14 +110,11 @@ _PEAK_COLUMNS = (
     "intensity",
     "resolution_nm_inv",
     "panel",
-    "n_pixels",
-    "photons",
-    "background_photons",
     "n_masked",
 )
 
-#: bumped when tables or columns change; TorchSX refuses a newer one
-SCHEMA_VERSION = 1
+#: largest enrich_p in the model-variance fit; --enrich-alpha default, TorchSX gate
+MODEL_VAR_ALPHA = 1e-3
 
 _SCHEMA = """
 CREATE TABLE geometry (
@@ -175,7 +172,8 @@ CREATE TABLE calibration (
     cell_c_A               DOUBLE,
     cell_alpha_deg         DOUBLE,
     cell_beta_deg          DOUBLE,
-    cell_gamma_deg         DOUBLE
+    cell_gamma_deg         DOUBLE,
+    rank                   INTEGER
 );
 
 CREATE TABLE integration (
@@ -184,7 +182,12 @@ CREATE TABLE integration (
     r_bg              DOUBLE,
     adu_per_photon    DOUBLE,
     bg_annulus_pixels DOUBLE,
-    aperture          VARCHAR
+    aperture          VARCHAR,
+    bg_model_var_scale DOUBLE,
+    bg_model_var_dmin_A DOUBLE,
+    bg_model_var_ref VARCHAR,
+    bg_model_var_alpha DOUBLE,
+    bg_model_var_n_ref BIGINT
 );
 
 CREATE TABLE frames (
@@ -193,15 +196,12 @@ CREATE TABLE frames (
     filename                 VARCHAR,
     event                    BIGINT,
     indexed                  BOOLEAN,
-    serial                   BIGINT,
     n_peaks                  INTEGER,
     peak_resolution_nm_inv   DOUBLE,
     scale                    DOUBLE,
     scale_sigma              DOUBLE,
-    num_reflections          INTEGER,
-    adu_per_photon           DOUBLE,
-    event_name               VARCHAR,
-    photon_energy_eV         DOUBLE
+    photon_energy_eV         DOUBLE,
+    rank                     INTEGER
 );
 
 CREATE TABLE crystals (
@@ -216,7 +216,6 @@ CREATE TABLE crystals (
     n_bright                 INTEGER,
     enrich_p                 DOUBLE,
     diffraction_limit_nm_inv DOUBLE,
-    num_reflections          INTEGER,
     cell_a_A                 DOUBLE,
     cell_b_A                 DOUBLE,
     cell_c_A                 DOUBLE,
@@ -251,7 +250,6 @@ CREATE TABLE reflections (
     n_pixels          INTEGER,
     background_model  DOUBLE,
     background_model_var DOUBLE,
-    n_pixels_total    INTEGER,
     n_masked          INTEGER,
     n_overlap         INTEGER
 );
@@ -263,9 +261,6 @@ CREATE TABLE peaks (
     intensity          DOUBLE,
     resolution_nm_inv  DOUBLE,
     panel              VARCHAR,
-    n_pixels           DOUBLE,
-    photons            DOUBLE,
-    background_photons DOUBLE,
     n_masked           INTEGER
 );
 """
@@ -302,6 +297,26 @@ def frame_id(filename: str, event: int) -> str:
     return digest.hexdigest()[:16]
 
 
+def check_unique_frames(files: Optional[dict]) -> None:
+    # frames are keyed by file and event, so a list may name each event once
+    spans = sorted(
+        (
+            str(getattr(info, "filename", key)),
+            int(getattr(info, "event_start", 0)),
+            int(getattr(info, "n_frames", 0)),
+        )
+        for key, info in (files or {}).items()
+    )
+    end: dict[str, int] = {}
+    for name, first, n in spans:
+        if first < end.get(name, 0):
+            raise ValueError(
+                f"{name} event {first} is listed more than once; a database holds "
+                "each frame once, so remove the repeat or write a .stream"
+            )
+        end[name] = first + n
+
+
 class DuckDBOffloader(_StreamWriter):
     """Write index results to a DuckDB database.
 
@@ -322,7 +337,8 @@ class DuckDBOffloader(_StreamWriter):
     cell : CellParams, optional
         Target cell, written to the ``cell`` table.
     geometry_file : str or Path, optional
-        Geometry file stored verbatim in ``geometry.geometry_file``.
+        Geometry file stored in ``geometry.geometry_file``, with ``clen`` moved by
+        any camera-length fit.
     files : dict, optional
         Loader file map. It resolves frame indices to file and event, and lists
         the frames that never indexed, which get ``indexed = FALSE``. Without it,
@@ -331,13 +347,27 @@ class DuckDBOffloader(_StreamWriter):
         Half-open range ``[lo, hi)`` of global frame indices this writer owns.
         Only frames in it receive unindexed rows, as ``--start``/``--stop`` and
         multi-GPU blocks require. ``None`` covers every file-event.
-    indexer_name : str, default "probixi"
-        Accepted for parity with :class:`DataOffloader`; not stored.
     panel : str, default "0"
         Panel name for peaks and reflections outside every geometry panel.
     integration : dict, optional
         Integration recipe (``radii``, ``adu_per_photon``, ``bg_annulus_pixels``,
         ``aperture``), as :attr:`~probixi.Probixi.integration_recipe` returns it.
+    calibration : dict or callable, optional
+        Calibration provenance, as :attr:`~probixi.Probixi.calibration_summary`
+        returns it, written to ``calibration`` on exit.
+    rank : int, default 0
+        Worker that processed these frames, stored in ``frames.rank`` and
+        ``calibration.rank`` so each frame joins the calibration it used.
+    calibrate_model_var : bool, default True
+        Rescale ``background_model_var`` on exit with
+        :func:`calibrate_model_variance`. Multi-GPU ranks leave this to
+        :func:`~probixi.tools.multigpu.merge_dbs`.
+    calibrate_alpha : float or None, default 1e-3
+        Largest ``enrich_p`` of a lattice in that fit, independent of the
+        enrichment gate on the written lattices. None uses every lattice.
+    error_model : bool, default True
+        After that, write each reflection's error model (``err_a``, ``err_b``)
+        with :func:`~probixi.io.errmodel.calibrate_error_model`.
 
     Notes
     -----
@@ -357,23 +387,31 @@ class DuckDBOffloader(_StreamWriter):
         geometry_file: Optional[PathLike] = None,
         files: Optional[dict] = None,
         frame_range: Optional[tuple[int, int]] = None,
-        indexer_name: str = "probixi",
         panel: str = "0",
         integration: Optional[dict] = None,
         calibration=None,
+        rank: int = 0,
+        calibrate_model_var: bool = True,
+        calibrate_alpha: Optional[float] = MODEL_VAR_ALPHA,
+        error_model: bool = True,
     ):
         super().__init__(
             path,
             geometry,
             geometry_file=geometry_file,
             files=files,
-            indexer_name=indexer_name,
             panel=panel,
         )
+        check_unique_frames(files)
         self.cell = cell
         self.integration = integration
-        #: calibration dict (or a callable giving it), written on exit
         self.calibration = calibration
+        self.rank = int(rank)
+        self.calibrate_model_var = bool(calibrate_model_var)
+        self.calibrate_alpha = calibrate_alpha
+        self.model_var_scale: Optional[float] = None
+        self.error_model = bool(error_model)
+        self.error_model_record: Optional[dict] = None
         self._crystal_rows: list[tuple] = []
         self._frame_range = frame_range
         self._conn = None
@@ -384,8 +422,14 @@ class DuckDBOffloader(_StreamWriter):
         self._n_peak = 0
         self._seen: set[int] = set()
         self._recip_scale: dict[str, float] = {}  # lambda0 / frame lambda, by frame id
+        self._inserter: Optional[ThreadPoolExecutor] = None
+        self._inserting: Optional[Future] = None
 
     def __enter__(self) -> "DuckDBOffloader":
+        # Rank 0 alone warns when the installed TorchSX cannot read this schema
+        mismatch = torchsx_mismatch() if self.rank == 0 else None
+        if mismatch:
+            warnings.warn(mismatch, stacklevel=2)
         if self.path.exists():
             self.path.unlink()
         self._conn = duckdb.connect(str(self.path))
@@ -393,17 +437,32 @@ class DuckDBOffloader(_StreamWriter):
         self._conn.execute(_SCHEMA)
         self._write_metadata_tables()
         self._conn.execute("COMMIT")
+        self._inserter = ThreadPoolExecutor(max_workers=1)
         return self
 
     def __exit__(self, *exc) -> None:
         if self._conn is None:
             return
         try:
+            self._drain()
             self._emit_unindexed()
             self._flush()
             self._write_calibration()
+            if self.calibrate_model_var and exc[0] is None:
+                self.model_var_scale = calibrate_model_variance(
+                    self._conn, alpha=self.calibrate_alpha
+                )
+                if self.error_model:
+                    from .errmodel import calibrate_error_model
+
+                    self.error_model_record = calibrate_error_model(
+                        self._conn, alpha=self.calibrate_alpha
+                    )
             self._conn.execute(_INDEXES)
         finally:
+            if self._inserter is not None:
+                self._inserter.shutdown()
+                self._inserter = None
             self._conn.close()
             self._conn = None
 
@@ -413,7 +472,7 @@ class DuckDBOffloader(_StreamWriter):
         if cal:
             cell = cal.get("cell") or (None,) * 6
             self._conn.execute(
-                "INSERT INTO calibration VALUES (" + ", ".join("?" * 22) + ")",
+                "INSERT INTO calibration VALUES (" + ", ".join("?" * 23) + ")",
                 [
                     _probixi_version(),
                     SCHEMA_VERSION,
@@ -441,6 +500,7 @@ class DuckDBOffloader(_StreamWriter):
                     cal.get("aperture"),
                     _as_float(cal.get("clen")),
                     *(_as_float(x) for x in cell),
+                    self.rank,
                 ],
             )
 
@@ -455,7 +515,6 @@ class DuckDBOffloader(_StreamWriter):
         if self._conn is None:
             raise RuntimeError("DuckDBOffloader must be used as a context manager")
         crystals = getattr(result, "crystals", [result])
-        self._serial += 1
         filename, event = self._locate(result.frame_index)
         fid = frame_id(filename, event)
         self._note_wavelength(fid, filename, event)
@@ -465,10 +524,9 @@ class DuckDBOffloader(_StreamWriter):
         for lattice_index, crystal in enumerate(crystals):
             cid = f"{fid}:{lattice_index}"
             refl = self._reflections(crystal)
-            n = refl[0].shape[1]
-            total += n
+            total += refl[0].shape[1]
             refl_chunks.append((cid, fid, *refl))
-            crystal_rows.append(self._crystal_row(crystal, cid, fid, lattice_index, n))
+            crystal_rows.append(self._crystal_row(crystal, cid, fid, lattice_index))
         frame = self._frame_row(
             fid,
             filename,
@@ -476,12 +534,10 @@ class DuckDBOffloader(_StreamWriter):
             result.frame_index,
             result.n_peaks,
             indexed=bool(crystals),
-            num_reflections=total if crystals else None,
             scale=crystals[0].scale if crystals else None,
             scale_sigma=crystals[0].scale_sigma if crystals else None,
-            gain=self._gain(crystals[0] if crystals else None),
         )
-        self._peak_chunks.append((fid, self._gain(result), peaks))
+        self._peak_chunks.append((fid, peaks))
         self._refl_chunks += refl_chunks
         self._crystal_rows += crystal_rows
         self._frame_rows.append(frame)
@@ -504,35 +560,19 @@ class DuckDBOffloader(_StreamWriter):
         """
         if self._conn is None:
             raise RuntimeError("DuckDBOffloader must be used as a context manager")
-        self._serial += 1
         filename, event = self._locate(result.frame_index)
         fid = frame_id(filename, event)
         self._note_wavelength(fid, filename, event)
 
         stats = result.kept_stats
         peaks = _to_array(
-            torch.stack(
-                [
-                    stats.row_centroid,
-                    stats.col_centroid,
-                    stats.intensity_sum,
-                    stats.background_sum,
-                    stats.size.to(stats.intensity_sum.dtype),
-                ]
-            )
+            torch.stack([stats.row_centroid, stats.col_centroid, stats.intensity_sum])
         )
         peaks = np.vstack([peaks, _nan_array(stats.n_masked, peaks.shape[1])])
-        gain = self._gain()
         frame = self._frame_row(
-            fid,
-            filename,
-            event,
-            result.frame_index,
-            peaks.shape[1],
-            indexed=False,
-            gain=gain,
+            fid, filename, event, result.frame_index, peaks.shape[1], indexed=False
         )
-        self._peak_chunks.append((fid, gain, peaks))
+        self._peak_chunks.append((fid, peaks))
         self._n_peak += peaks.shape[1]
         self._frame_rows.append(frame)
         if result.frame_index is not None:
@@ -554,12 +594,34 @@ class DuckDBOffloader(_StreamWriter):
             or self._n_peak >= _FLUSH_ROWS
             or len(self._frame_rows) >= _FLUSH_ROWS
         ):
+            self._flush_behind()
+
+    def _flush_behind(self) -> None:
+        # Insert the buffered rows on the writer thread one flush at a time
+        self._drain()
+        if self._inserter is None:
             self._flush()
+            return
+        batch = copy.copy(self)
+        self._frame_rows, self._crystal_rows = [], []
+        self._refl_chunks, self._peak_chunks = [], []
+        self._recip_scale = {}
+        self._n_refl = self._n_peak = 0
+        self._inserting = self._inserter.submit(batch._flush)
+
+    def _drain(self) -> None:
+        # Wait for the flush in flight and raise its error here
+        if self._inserting is not None:
+            inserting, self._inserting = self._inserting, None
+            inserting.result()
 
     def _write_metadata_tables(self) -> None:
         assert self._conn is not None
         g = self.geometry
-        bc = g.get("beam_center") or (None, None)
+        bc = [
+            None if v is None else float(v) + 0.5
+            for v in g.get("beam_center") or (None, None)
+        ]
         wavelength = g.get("wavelength")
         photon_eV = (
             EV_ANGSTROM / float(wavelength) if wavelength not in (None, 0.0) else None
@@ -588,7 +650,8 @@ class DuckDBOffloader(_StreamWriter):
             r = self.integration
             radii = r.get("radii") or (None, None, None)
             self._conn.execute(
-                "INSERT INTO integration VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO integration (r_peak, r_gap, r_bg, adu_per_photon, "
+                "bg_annulus_pixels, aperture) VALUES (?, ?, ?, ?, ?, ?)",
                 [
                     *(_as_float(x) for x in radii),
                     _as_float(r.get("adu_per_photon")),
@@ -614,31 +677,17 @@ class DuckDBOffloader(_StreamWriter):
                 ],
             )
 
-    def _gain(self, result=None) -> float:
-        # ADU per photon the frame was processed with, else the geometry's; 1 if unset
-        g = getattr(result, "adu_per_photon", None) if result is not None else None
-        if g is None:
-            g = (self.geometry or {}).get("adu_per_photon")
-        try:
-            g = float(g)
-        except (TypeError, ValueError):
-            return 1.0
-        return g if g > 0.0 else 1.0
-
     def _peaks(self, result: "IndexResult") -> np.ndarray:
-        n = len(result.intensities)
         return np.array(
             [
                 *_to_array(result.positions).reshape(-1, 2).T,
                 _to_array(result.intensities),
-                _to_array(result.peak_background_sum, n),
-                _to_array(result.peak_n_pixels, n),
-                _nan_array(result.peak_n_masked, n),
+                _nan_array(result.peak_n_masked, len(result.intensities)),
             ]
         )
 
     def _reflections(self, result: "IndexResult") -> tuple:
-        # pos (2, N), hkl (3, N), I/sigma/peak/bg (4, N), extras (6, N); NaN unrecorded
+        # pos (2, N), hkl (3, N), I/sigma/peak/bg (4, N), extras (5, N); NaN unrecorded
         if result.predicted_hkl is not None:
             assert (
                 result.predicted_positions is not None
@@ -662,7 +711,7 @@ class DuckDBOffloader(_StreamWriter):
             extras = _reflection_extras(result)
             extras = np.array(extras) if extras else np.full((3, pos.shape[1]), np.nan)
             flags = _reflection_flags(result)
-            flags = np.array(flags) if flags else np.full((3, pos.shape[1]), np.nan)
+            flags = np.array(flags) if flags else np.full((2, pos.shape[1]), np.nan)
             extras = np.vstack([extras, flags])
         else:
             indexed = _to_array(result.indexed_mask, dtype=bool)
@@ -677,7 +726,7 @@ class DuckDBOffloader(_StreamWriter):
                     zero,
                 ]
             )
-            extras = np.full((6, pos.shape[1]), np.nan)
+            extras = np.full((5, pos.shape[1]), np.nan)
         # an integrated disk with no usable pixel (sigma 0) is kept, flagged
         keep = np.isfinite(vals[1])
         if result.predicted_hkl is None:
@@ -693,10 +742,8 @@ class DuckDBOffloader(_StreamWriter):
         n_peaks: int,
         *,
         indexed: bool,
-        num_reflections: Optional[int] = None,
         scale: Optional[float] = None,
         scale_sigma: Optional[float] = None,
-        gain: Optional[float] = None,
     ) -> tuple:
         return (
             fid,
@@ -704,22 +751,17 @@ class DuckDBOffloader(_StreamWriter):
             filename,
             int(event),
             indexed,
-            int(self._serial),
             int(n_peaks),
             None,  # peak_resolution_nm_inv: set from the peaks on flush
             _as_float(scale),
             _as_float(scale_sigma),
-            None if num_reflections is None else int(num_reflections),
-            _as_float(gain),
-            *self._event_meta(filename, event),
+            self._energy(filename, event),
+            self.rank,
         )
 
-    def _event_meta(self, filename: str, event: int) -> tuple:
-        names, energies = self._event_names.get(filename), self._energies.get(filename)
-        return (
-            None if names is None else names[event],
-            None if energies is None else _as_float(energies[event]),
-        )
+    def _energy(self, filename: str, event: int) -> Optional[float]:
+        energies = self._energies.get(filename)
+        return None if energies is None else _as_float(energies[event])
 
     def _crystal_row(
         self,
@@ -727,7 +769,6 @@ class DuckDBOffloader(_StreamWriter):
         cid: str,
         fid: str,
         lattice_index: int,
-        num_reflections: int,
     ) -> tuple:
         recovered = B_to_cell(result.A)
         A = result.A.detach().cpu().tolist()
@@ -749,7 +790,6 @@ class DuckDBOffloader(_StreamWriter):
             None if result.n_bright is None else int(result.n_bright),
             _as_float(result.enrich_p),
             drl,
-            int(num_reflections),
             recovered.a,  # B_to_cell returns edges in Å
             recovered.b,
             recovered.c,
@@ -784,7 +824,8 @@ class DuckDBOffloader(_StreamWriter):
                         idx,
                         filename,
                         physical_event,
-                        *self._event_meta(filename, physical_event),
+                        self._energy(filename, physical_event),
+                        rank=self.rank,
                     )
                 )
                 if len(self._frame_rows) >= _FLUSH_ROWS:
@@ -827,27 +868,21 @@ class DuckDBOffloader(_StreamWriter):
     def _peak_table(self) -> tuple[dict, np.ndarray]:
         if not self._peak_chunks:
             return {}, np.zeros(0)
-        fid, gain, chunks = zip(*self._peak_chunks)
+        fid, chunks = zip(*self._peak_chunks)
         n = [c.shape[1] for c in chunks]
-        row, col, intensity, bg, npix, nmask = np.concatenate(chunks, axis=1)
+        row, col, intensity, nmask = np.concatenate(chunks, axis=1)
         recip = self._recips(fid, n, row, col)
         has = np.array(n) > 0
         starts = (np.cumsum(n) - n)[has]
         recips = np.zeros(len(n))
         recips[has] = np.fmax(0.0, np.fmax.reduceat(recip, starts))
-        gain = np.repeat(gain, n)
-        with np.errstate(all="ignore"):
-            photons, bg_photons = (intensity + bg) / gain, bg / gain
         columns = (
             np.repeat(fid, n),
-            col,
-            row,
+            col + 0.5,
+            row + 0.5,
             intensity,
             recip,
             self._panels_for(col, row),
-            npix,
-            photons,
-            bg_photons,
             _int_column(nmask),
         )
         return dict(zip(_PEAK_COLUMNS, columns)), recips
@@ -858,28 +893,20 @@ class DuckDBOffloader(_StreamWriter):
         cid, fid, pos, hkl, vals, extras = zip(*self._refl_chunks)
         n = [p.shape[1] for p in pos]
         row, col = np.concatenate(pos, axis=1)
-        (
-            n_pix,
-            bg_model,
-            bg_var,
-            n_total,
-            n_masked,
-            n_overlap,
-        ) = np.concatenate(extras, axis=1)
+        n_pix, bg_model, bg_var, n_masked, n_overlap = np.concatenate(extras, axis=1)
         recorded = ~np.isnan(n_pix)
         columns = (
             np.repeat(cid, n),
             np.repeat(fid, n),
             *np.concatenate(hkl, axis=1),
             *np.concatenate(vals, axis=1),
-            col,
-            row,
+            col + 0.5,
+            row + 0.5,
             self._panels_for(col, row),
             self._recips(fid, n, row, col),
             (np.where(recorded, n_pix, 0).astype(np.int64), recorded),
             (bg_model, np.isfinite(bg_model)),
             (bg_var, np.isfinite(bg_var)),
-            _int_column(n_total),
             _int_column(n_masked),
             _int_column(n_overlap),
         )
@@ -934,14 +961,12 @@ class DuckDBOffloader(_StreamWriter):
 
 
 def _to_array(t, n: int = 0, dtype=np.float64) -> np.ndarray:
-    # Optional tensor -> array, or zeros(n) when it was not recorded
     if t is None:
         return np.zeros(n, dtype=dtype)
     return t.detach().cpu().numpy().astype(dtype)
 
 
 def _reflection_extras(result) -> tuple:
-    # (n_pixels, background_model, background_model_var) lists; () if not integrated
     cols = (
         result.predicted_n_pixels,
         result.predicted_bg_model,
@@ -974,12 +999,8 @@ def _columns(names: tuple, rows: list) -> dict:
 
 
 def _probixi_version() -> Optional[str]:
-    try:
-        from importlib.metadata import version
-
-        return version("probixi")
-    except Exception:  # noqa: BLE001 - version is provenance only
-        return None
+    # The source tree's own version: installed metadata can belong to another checkout
+    return __version__
 
 
 def _as_float(value) -> Optional[float]:
@@ -990,10 +1011,204 @@ def _as_float(value) -> Optional[float]:
 
 
 def _unindexed_frame_row(
-    fid: str, idx: int, fname: str, event: int, name=None, energy=None
+    fid: str, idx: int, fname: str, event: int, energy=None, rank=0
 ) -> tuple:
     row: list = [None] * len(_FRAME_COLUMNS)
     row[:5] = (fid, int(idx), fname, int(event), False)
-    row[_FRAME_COLUMNS.index("event_name")] = name
     row[_FRAME_COLUMNS.index("photon_energy_eV")] = energy
+    row[_FRAME_COLUMNS.index("rank")] = int(rank)
     return tuple(row)
+
+
+MODEL_VAR_SAMPLE = 2_000_000
+MODEL_VAR_SEED = 1988
+MODEL_VAR_MIN_OBS = 1000
+MODEL_VAR_RANGE = (0.05, 20.0)
+MODEL_VAR_ITERS = 8
+
+
+def _robust_sd(z: np.ndarray) -> float:
+    return float(1.4826 * np.median(np.abs(z - np.median(z))))
+
+
+def fit_model_var_scale(
+    intensity_model: np.ndarray,
+    var_bg: np.ndarray,
+    gain: float,
+) -> Optional[float]:
+    # sigma^2 = k var_bg + gain max(I, 0), in ADU; the sample must carry little signal
+    im = np.asarray(intensity_model, dtype=np.float64)
+    vb = np.asarray(var_bg, dtype=np.float64)
+    ok = np.isfinite(im) & np.isfinite(vb) & (vb > 0)
+    im, vb = im[ok], vb[ok]
+    if im.size < MODEL_VAR_MIN_OBS:
+        return None
+    poisson = float(gain) * np.clip(im, 0.0, None)
+    k = 1.0
+    for _ in range(MODEL_VAR_ITERS):
+        s = _robust_sd(im / np.sqrt(k * vb + poisson))
+        if not s > 0:
+            return None
+        k_new = min(max(k * s * s, MODEL_VAR_RANGE[0]), MODEL_VAR_RANGE[1])
+        done = abs(k_new - k) < 1e-4 * k
+        k = k_new
+        if done:
+            break
+    return k
+
+
+RUN_LIMIT_QUANTILE = 0.1
+
+
+def run_resolution_limit(conn) -> Optional[float]:
+    # Run resolution in Å, a quantile in d of the crystals' limits; TorchSX's --dmin
+    tables = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
+    if "crystals" not in tables:
+        return None
+    row = conn.execute(
+        "SELECT quantile_cont(10.0 / diffraction_limit_nm_inv, ?) FROM crystals "
+        "WHERE diffraction_limit_nm_inv > 0",
+        [RUN_LIMIT_QUANTILE],
+    ).fetchone()
+    return float(row[0]) if row and row[0] else None
+
+
+_MODEL_VAR_COLUMNS = {
+    "bg_model_var_scale": "DOUBLE",
+    "bg_model_var_dmin_A": "DOUBLE",
+    "bg_model_var_ref": "VARCHAR",
+    "bg_model_var_alpha": "DOUBLE",
+    "bg_model_var_n_ref": "BIGINT",
+}
+
+
+def _add_model_var_columns(conn) -> None:
+    for col, typ in _MODEL_VAR_COLUMNS.items():
+        conn.execute(f"ALTER TABLE integration ADD COLUMN IF NOT EXISTS {col} {typ}")
+
+
+def calibrate_model_variance(
+    conn,
+    *,
+    alpha: Optional[float] = MODEL_VAR_ALPHA,
+) -> Optional[float]:
+    # k comes from unmasked reflections past their crystal's limit, to the run's limit
+    tables = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
+    if not {"integration", "reflections", "crystals"} <= tables:
+        return None
+    _add_model_var_columns(conn)
+    row = conn.execute(
+        "SELECT adu_per_photon, bg_annulus_pixels, bg_model_var_scale "
+        "FROM integration LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return None
+    gain, n_bg, done = row
+    if done is not None:
+        return float(done)
+    if not n_bg or n_bg <= 0 or not gain or gain <= 0:
+        return None
+    cut = run_resolution_limit(conn)
+    if not cut or cut <= 0:
+        return None
+    k = None
+    for a in (alpha, None) if alpha is not None else (None,):
+        gate, params = ("", []) if a is None else ("AND c.enrich_p <= ?", [float(a)])
+        ref = conn.execute(
+            f"""
+            SELECT im, vb FROM (
+                SELECT r.intensity + r.n_pixels * r.background - r.background_model AS im,
+                       r.background_model_var * (1 + ? / r.n_pixels) AS vb
+                FROM reflections r JOIN crystals c USING (crystal_id)
+                WHERE c.diffraction_limit_nm_inv > 0
+                  AND r.resolution_nm_inv > c.diffraction_limit_nm_inv
+                  AND r.resolution_nm_inv <= ? {gate}
+                  AND r.n_pixels > 0 AND r.background_model IS NOT NULL
+                  AND r.background_model_var > 0
+                  AND coalesce(r.n_masked, 0) = 0 AND coalesce(r.n_overlap, 0) = 0
+            ) AS past_limit
+            USING SAMPLE reservoir({MODEL_VAR_SAMPLE} ROWS) REPEATABLE ({MODEL_VAR_SEED})
+            """,
+            [float(n_bg), 10.0 / float(cut), *params],
+        ).fetchnumpy()
+        k = fit_model_var_scale(ref["im"], ref["vb"], float(gain))
+        if k is not None:
+            break
+    if k is None:
+        return None
+    if a is None and alpha is not None:
+        warnings.warn(
+            f"Fewer than {MODEL_VAR_MIN_OBS} reference reflections lie on lattices "
+            f"with enrich_p <= {alpha:g}. The model variance is fitted on every lattice."
+        )
+    conn.execute(
+        "UPDATE reflections SET background_model_var = background_model_var * ? "
+        "WHERE background_model_var IS NOT NULL",
+        [k],
+    )
+    conn.execute(
+        "UPDATE integration SET bg_model_var_scale = ?, bg_model_var_dmin_A = ?, "
+        "bg_model_var_ref = ?, bg_model_var_alpha = ?, bg_model_var_n_ref = ?",
+        [
+            k,
+            float(cut),
+            "all" if a is None else "enrich_pass",
+            None if a is None else float(a),
+            int(ref["im"].size),
+        ],
+    )
+    return k
+
+
+def recalibrate_model_variance(
+    conn, *, alpha: Optional[float] = MODEL_VAR_ALPHA
+) -> Optional[float]:
+    """Undo the recorded model-variance scale and fit it again.
+
+    Divides ``background_model_var`` by ``integration.bg_model_var_scale``,
+    clears the record and calls :func:`calibrate_model_variance`, all in one
+    transaction. A database with an ``error_model`` gets it fitted again, with
+    the signal gain it records.
+
+    Parameters
+    ----------
+    conn : duckdb.DuckDBPyConnection
+        Writable connection to a probixi database, outside a transaction.
+    alpha : float or None, default 1e-3
+        Largest ``enrich_p`` of a reference lattice. None uses every lattice.
+
+    Returns
+    -------
+    float or None
+        The new scale, or None when nothing could be fitted.
+    """
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        _add_model_var_columns(conn)
+        row = conn.execute(
+            "SELECT bg_model_var_scale FROM integration LIMIT 1"
+        ).fetchone()
+        if row and row[0]:
+            conn.execute(
+                "UPDATE reflections SET background_model_var = background_model_var / ? "
+                "WHERE background_model_var IS NOT NULL",
+                [row[0]],
+            )
+            cleared = ", ".join(f"{col} = NULL" for col in _MODEL_VAR_COLUMNS)
+            conn.execute(f"UPDATE integration SET {cleared}")
+        k = calibrate_model_variance(conn, alpha=alpha)
+        tables = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
+        if "error_model" in tables:
+            from .errmodel import calibrate_error_model
+
+            gain = conn.execute(
+                "SELECT signal_gain FROM error_model LIMIT 1"
+            ).fetchone()
+            calibrate_error_model(
+                conn, signal_gain=gain[0] if gain else None, alpha=alpha
+            )
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return k

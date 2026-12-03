@@ -4,12 +4,12 @@ import numpy as np
 import torch
 
 from probixi.indexer.lattice import B_to_cell
-from probixi.indexer.refine import _assign_hkls, _cell_dofs
+from probixi.indexer.refine import CELL_ROUNDS, _assign_hkls, _cell_dofs
 from probixi.io.cell import CellParams
 
 
 def _rotation(x, y, z):
-    # Rodrigues R(w) and the left Jacobian Jl(w), with dR/dw_j = [Jl e_j]x R
+    # Rodrigues rotation of w and the left Jacobian cross matrices of its derivative
     s2 = x * x + y * y + z * z
     t2 = max(s2, 1e-24)
     t = math.sqrt(t2)
@@ -49,7 +49,7 @@ def _rotation(x, y, z):
 
 
 def _cell_basis(p, cols):
-    # B = M^-T (lower triangular) and G_l = -dM_l^T so that dB_l = B G_l B
+    # Lower triangular B = M^-T and G_l = -dM_l^T so that dB_l = B G_l B
     a, b, c, al, be, ga = p
     ca, cb, cg = math.cos(al), math.cos(be), math.cos(ga)
     sa, sb, sg = math.sin(al), math.sin(be), math.sin(ga)
@@ -102,21 +102,22 @@ def _cell_basis(p, cols):
 
 
 def _gram(ext):
-    # ext = [f; J^T] gives Z[0, 0] = f.f, Z[1:, 0] = J^T f, and Z[1:, 1:] = J^T J
-    ext = ext.astype(np.float32)
+    # Gram matrix of ext = [f J^T] which holds f.f and J^T f and J^T J
     return ext @ ext.T
 
 
 def _evaluator(U0, p0, cols, T, prior_width, hkl, q, khat, s_perp, s_par):
-    # x -> (A, [f; J^T]): residuals A h - q across and along k, then the cell prior
+    # Maps x to A and [f J^T] for the residuals across and along k and the cell prior
     n, d = len(hkl), len(cols)
-    W = np.empty((n, 4, 3))
-    W[:, :3] = (np.eye(3) - khat[:, :, None] * khat[:, None, :]) / s_perp
+    W = np.empty((n, 4, 3), np.float32)
+    W[:, :3] = (
+        np.eye(3, dtype=np.float32) - khat[:, :, None] * khat[:, None, :]
+    ) / s_perp
     W[:, 3] = khat / s_par
     K = (W[:, :, :, None] * hkl[:, None, None, :]).reshape(4 * n, 9).T.copy()
     Wq = np.einsum("nrc,nc->nr", W, q).reshape(-1)
     Tw = T / prior_width[:, None]
-    Jprior = np.zeros((3 + d, 6))
+    Jprior = np.zeros((3 + d, 6), np.float32)
     Jprior[3:] = Tw.T
 
     def evaluate(x):
@@ -126,7 +127,7 @@ def _evaluator(U0, p0, cols, T, prior_width, hkl, q, khat, s_perp, s_par):
             for k in ks:
                 p[k] += x[3 + j]
         B, G = _cell_basis(p, cols)
-        S = np.array([*R, *cross, *B, *G]).reshape(-1, 3)
+        S = np.array([*R, *cross, *B, *G], np.float32).reshape(-1, 3)
         Bm = S[12:15]
         A = S[:3] @ (U0 @ Bm)
         dA = np.concatenate(
@@ -136,10 +137,10 @@ def _evaluator(U0, p0, cols, T, prior_width, hkl, q, khat, s_perp, s_par):
                 (A @ (S[15:] @ Bm).reshape(d, 3, 3)).reshape(d, 9),
             ]
         )
-        ext = np.empty((4 + d, 4 * n + 6))
+        ext = np.empty((4 + d, 4 * n + 6), np.float32)
         np.matmul(dA, K, out=ext[:, : 4 * n])
         ext[0, : 4 * n] -= Wq
-        ext[0, 4 * n :] = Tw @ x[3:]
+        ext[0, 4 * n :] = Tw @ np.float32(x[3:])
         ext[1:, 4 * n :] = Jprior
         return A, ext
 
@@ -155,7 +156,6 @@ def refine_analytic(
     template,
     q_tolerance,
     iters=8,
-    rounds=2,
     edge_tolerance=0.05,
     angle_tolerance_rad=math.radians(3.0),
     wavelength=None,
@@ -182,38 +182,40 @@ def refine_analytic(
     T, p0 = _cell_dofs(cell0, wd, torch.device("cpu"))
     cols = [[k for k, v in enumerate(col) if v] for col in T.T.tolist()]
     p0 = p0.tolist()
-    T = T.double().numpy()
+    T = T.numpy()
     m = 3 + len(cols)
     if int(indexed.sum()) * 3 <= m:  # 3 residuals per peak must outnumber parameters
         return None
-    A64 = A_d.double().numpy()
-    q64 = q_d.double().numpy()
+    A_h = A_d.numpy()
+    q_h = q_d.numpy()
     try:
-        U0 = A64 @ np.linalg.inv(np.array(_cell_basis(p0, cols)[0]).reshape(3, 3))
+        B0 = np.array(_cell_basis(p0, cols)[0], np.float32).reshape(3, 3)
+        U0 = A_h @ np.linalg.inv(B0)
     except (ArithmeticError, ValueError, np.linalg.LinAlgError):
         return None
     # Gaussian prior of a third of the acceptance window on each cell parameter
     prior_width = (
         np.array(
             [edge_tolerance * c0.a, edge_tolerance * c0.b, edge_tolerance * c0.c]
-            + [angle_tolerance_rad] * 3
+            + [angle_tolerance_rad] * 3,
+            np.float32,
         )
         / 3.0
     )
-    # khat = scattered-beam direction; no wavelength leaves all residual perpendicular
-    khat = np.zeros_like(q64)
+    # Scattered beam direction which without a wavelength leaves every residual across
+    khat = np.zeros_like(q_h)
     has_k = wavelength is not None and wavelength > 0
     if has_k:
-        k_out = q64 + np.array([0.0, 0.0, 1.0 / wavelength])
+        k_out = q_h + np.array([0.0, 0.0, 1.0 / wavelength], np.float32)
         norm = np.maximum(np.linalg.norm(k_out, axis=-1, keepdims=True), 1e-12)
         khat = k_out / norm
 
     def split(Am, hkl_, sel):
-        r = hkl_.double().numpy()[sel] @ Am.T - q64[sel]
+        r = hkl_.numpy()[sel] @ Am.T - q_h[sel]
         par = (r * khat[sel]).sum(-1)
         return r - par[:, None] * khat[sel], par
 
-    perp, par = split(A64, hkl_d, indexed.numpy())
+    perp, par = split(A_h, hkl_d, indexed.numpy())
     s_par = max(math.sqrt(np.square(par).mean()), 1e-9)
     s_perp = max(
         math.sqrt(np.square(perp).sum(-1).mean() / (2.0 if has_k else 3.0)), 1e-9
@@ -226,10 +228,10 @@ def refine_analytic(
         total = np.square(perp).sum() / s_perp**2 + np.square(par).sum() / s_par**2
         return float(total) / (4 * len(par))
 
-    before = mean_square(A64, hkl_d, indexed)
+    before = mean_square(A_h, hkl_d, indexed)
     theta = np.zeros(m, dtype=np.float32)
     A_new = A_d
-    for _ in range(rounds):
+    for _ in range(CELL_ROUNDS):
         if int(indexed.sum()) * 3 <= m:
             return None
         sel = indexed.numpy()
@@ -239,8 +241,8 @@ def refine_analytic(
             cols,
             T,
             prior_width,
-            hkl_d.double().numpy()[sel],
-            q64[sel],
+            hkl_d.numpy()[sel],
+            q_h[sel],
             khat[sel],
             s_perp,
             s_par,
@@ -255,7 +257,7 @@ def refine_analytic(
         for _ in range(iters):
             Hm = Z[1:, 1:].copy()
             diag = np.einsum("ii->i", Hm)  # writable view of the diagonal
-            diag += lam * diag + np.float32(1e-18)  # Marquardt: damping scales J^T J
+            diag += lam * diag + np.float32(1e-18)  # Marquardt damping scales J^T J
             try:
                 step = np.linalg.solve(Hm, -Z[1:, 0])
             except Exception:
@@ -276,15 +278,14 @@ def refine_analytic(
                 theta, A_cur, Z, loss, lam = cand, A_c, Zc, lc, lam / 3.0
             else:
                 lam *= 10.0
-        A32 = A_cur.astype(np.float32)
-        if not np.isfinite(A32).all():
+        if not np.isfinite(A_cur).all():
             return None
-        A_new = torch.from_numpy(A32)
+        A_new = torch.from_numpy(A_cur)
         hkl_d, indexed = _assign_hkls(A_new, q_d, q_tolerance)
     n = int(indexed.sum())
     if n == 0:
         return None
-    improved = mean_square(A_new.double().numpy(), hkl_d, indexed) <= before
+    improved = mean_square(A_new.numpy(), hkl_d, indexed) <= before
     sq = (hkl_d @ A_new.transpose(-1, -2) - q_d).square().sum(-1)
     rmsd = float(torch.sqrt(sq[indexed].mean()))
     return (

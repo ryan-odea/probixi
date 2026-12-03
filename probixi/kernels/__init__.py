@@ -40,7 +40,8 @@ def use_engine(engine):
     -----
     The policy is read when a kernel is dispatched, so a lazy frame iterator or
     stream must also be consumed inside the block.
-    :meth:`probixi.Probixi.calibrate` always runs under ``REFERENCE``.
+    :meth:`probixi.Probixi.calibrate` runs under the caller's policy, or under
+    ``REFERENCE`` when ``Probixi.accelerated_calibration`` is False.
     """
     token = _engine.set(Engine(engine))
     try:

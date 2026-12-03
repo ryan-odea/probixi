@@ -151,13 +151,9 @@ def test_refine_from_near_truth_keeps_or_lowers_rmsd(cell):
     A_seed = (sim.proper_rotation(99, max_angle_deg=0.5) @ A_true).unsqueeze(0)
 
     [res] = refine_multiframe_known_B(
-        [A_seed], [q], q_tolerance=0.01, max_iters=120, reassign_every=20, min_indexed=6
+        [A_seed], [q], q_tolerance=0.01, max_iters=120, reassign_every=20
     )
     assert isinstance(res, RefineResult)
-    hist = res.history
-    assert hist.numel() > 0
-    # overall non-increasing trend: final loss does not exceed the initial loss
-    assert float(hist[-1]) <= float(hist[0]) + 1e-9
     assert int(res.n_indexed[0]) >= 6
     assert float(res.rmsd[0]) < 0.01
 
@@ -170,7 +166,7 @@ def test_refine_recovers_orientation_from_perturbed_seed(cell):
     A_seed = (sim.proper_rotation(123, max_angle_deg=0.4) @ A_true).unsqueeze(0)
 
     [res] = refine_multiframe_known_B(
-        [A_seed], [q], q_tolerance=0.01, max_iters=150, reassign_every=20, min_indexed=6
+        [A_seed], [q], q_tolerance=0.01, max_iters=150, reassign_every=20
     )
     # refined basis predicts the synthetic q within the tolerance for indexed peaks
     A_ref = res.A[0]
@@ -359,3 +355,124 @@ def test_refine_cell_returns_none_when_underdetermined():
     hkl = torch.zeros(2, 3, dtype=DT)
     indexed = torch.ones(2, dtype=torch.bool)
     assert refine_cell(A0, q, hkl, indexed, target, 1e-3) is None
+
+
+def test_refine_cell_reference_builds_its_jacobian_in_forward_mode(monkeypatch):
+    # reverse mode costs one pass per residual (4 per indexed peak); forward mode one per parameter
+    from probixi.kernels import use_engine
+
+    seen = []
+    real = torch.autograd.functional.jacobian
+
+    def spy(func, inputs, **kw):
+        seen.append(kw.get("strategy"))
+        return real(func, inputs, **kw)
+
+    monkeypatch.setattr(torch.autograd.functional, "jacobian", spy)
+    target = CellParams(
+        50.0, 60.0, 70.0, *(math.radians(90),) * 3, lattice_type="orthorhombic"
+    )
+    truth = CellParams(
+        50.5, 60.6, 70.7, *(math.radians(90),) * 3, lattice_type="orthorhombic"
+    )
+    with use_engine("reference"):
+        out, _ = _refine_from_target(target, truth)
+    assert out is not None and seen and set(seen) == {"forward-mode"}
+    assert B_to_cell(out[0]).a == pytest.approx(50.5, rel=2e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_kernel_refines_frames_above_128_peaks_like_the_reference():
+    from probixi.indexer.refine import (
+        _axis_angle_to_rotation,
+        refine_multiframe_known_B,
+    )
+    from probixi.kernels import Engine, use_engine
+
+    pytest.importorskip("triton")
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    B = torch.diag(torch.tensor([1 / 60.0, 1 / 90.0, 1 / 150.0], device=dev))
+    A_list, q_list = [], []
+    for n in (300, 40):  # the large frame used to send the batch to the reference
+        A_true = _axis_angle_to_rotation(torch.randn(3, device=dev)) @ B
+        hkl = torch.randint(-12, 13, (n, 3), device=dev).float()
+        q_list.append(hkl @ A_true.T + 2e-4 * torch.randn(n, 3, device=dev))
+        A_list.append(
+            torch.stack(
+                [
+                    _axis_angle_to_rotation(0.01 * torch.randn(3, device=dev)) @ A_true
+                    for _ in range(4)
+                ]
+            )
+        )
+    with use_engine(Engine.REFERENCE):
+        ref = refine_multiframe_known_B(A_list, q_list)
+    with use_engine(Engine.ACCELERATED):
+        out = refine_multiframe_known_B(A_list, q_list)
+    for r, o in zip(ref, out):
+        torch.testing.assert_close(o.A, r.A, rtol=1e-5, atol=1e-7)
+        assert torch.equal(o.hkl, r.hkl) and torch.equal(o.n_indexed, r.n_indexed)
+
+
+@pytest.mark.parametrize("batch_min", [1, 100])
+@pytest.mark.parametrize("wavelength", [None, 1.0])
+@pytest.mark.parametrize("lattice", ["hexagonal", "monoclinic", "triclinic"])
+def test_cell_refinement_kernels_match_each_crystal_refined_alone(
+    lattice, wavelength, batch_min, monkeypatch
+):
+    from probixi.indexer import refine
+    from probixi.indexer.refine import refine_cells
+    from probixi.kernels import Engine, use_engine
+
+    monkeypatch.setattr(refine, "_BATCH_MIN", batch_min)
+
+    cell = {
+        "hexagonal": CellParams(62.0, 62.0, 111.0, *map(math.radians, (90, 90, 120))),
+        "monoclinic": _monoclinic(111.9, 172.2, 41.2, 106.2),
+        "triclinic": CellParams(
+            40.1, 52.3, 61.7, *map(math.radians, (84.9, 79.3, 67.8))
+        ),
+    }[lattice]
+    cell.lattice_type = cell.lattice_type or lattice
+    g = torch.Generator().manual_seed(0)
+    crystals = []
+    for n in (40, 150, 500):
+        A = _axis_angle_to_rotation(torch.randn(3, generator=g)) @ cell_to_B(
+            cell, dtype=DT
+        )
+        hkl = torch.randint(-12, 13, (n, 3), generator=g).to(DT)
+        q = hkl @ A.T + 3e-6 * torch.randn(n, 3, generator=g)
+        tilt = _axis_angle_to_rotation(2e-3 * torch.randn(3, generator=g))
+        A0 = tilt @ A @ torch.diag(1 + 4e-3 * torch.randn(3, generator=g))
+        crystals.append((A0, q))
+    tol = 0.25 * float(torch.linalg.vector_norm(crystals[0][0], dim=0).min())
+    args = [(A0, q, *_assign_hkls(A0, q, tol)) for A0, q in crystals]
+    args.append((A0, q[:1], *_assign_hkls(A0, q[:1], tol)))  # underdetermined
+    batch = [list(column) for column in zip(*args)]
+    wavelengths = [wavelength] * len(args)
+    with use_engine(Engine.REFERENCE):
+        alone = refine_cells(*batch, cell, tol, wavelength=wavelengths)
+    together = refine_cells(*batch, cell, tol, wavelength=wavelengths)
+    assert alone[-1] is None and together[-1] is None
+    for r, o in zip(alone[:-1], together[:-1]):
+        torch.testing.assert_close(o[0], r[0], rtol=1e-5, atol=1e-7)
+        assert torch.equal(o[1], r[1].long()) and torch.equal(o[2], r[2])
+        assert o[4] == r[4]
+
+
+def test_adam_step_matches_torch_adam_bit_for_bit():
+    from probixi.indexer.refine import _adam_step
+
+    g = torch.Generator().manual_seed(0)
+    grads = [torch.randn(4, 7, 3, generator=g) for _ in range(40)]
+    a = torch.zeros(4, 7, 3, requires_grad=True)
+    b = torch.zeros(4, 7, 3, requires_grad=True)
+    opt = torch.optim.Adam([a], lr=0.01)
+    m, v = torch.zeros_like(b), torch.zeros_like(b)
+    for t, grad in enumerate(grads, 1):
+        a.grad = grad.clone()
+        opt.step()
+        b.grad = grad.clone()
+        _adam_step(b, m, v, t, 0.01)
+    assert torch.equal(a, b)

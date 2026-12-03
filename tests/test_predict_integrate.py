@@ -76,7 +76,9 @@ def test_excitation_errors_within_partiality_threshold(cell):
         A, geom, detector_q_max(geom, SHAPE), partiality_threshold=thr
     )
     assert len(pred) > 0
-    assert float(pred.excitation_error.abs().max()) < thr
+    s = pred.q * WAVELENGTH
+    s[:, 2] += 1.0
+    assert float((torch.linalg.vector_norm(s, dim=-1) - 1.0).abs().max()) < thr
 
 
 def test_predicted_positions_cover_injected_lattice_peaks(cell):
@@ -243,9 +245,9 @@ def test_integrate_reports_disk_pixels_and_model_background():
         n_bg=200.0,
         radii=(2.0, 4.0, 6.0),
     )
-    assert len(out) == 10
-    n_pix, bg_model, bg_model_var, n_total, n_masked = out[5:]
-    assert int(n_total[0]) == 13 and int(n_masked[0]) == 0
+    assert len(out) == 9
+    n_pix, bg_model, bg_model_var, n_masked = out[5:]
+    assert int(n_masked[0]) == 0
     # a radius-2 disk holds the 13 integer offsets with dr^2 + dc^2 <= 4
     assert int(n_pix[0]) == 13
     # the model background is the mean image summed over exactly those pixels
@@ -274,7 +276,7 @@ def test_integrate_reports_disk_pixels_and_model_background():
     )
     assert int(out1[5][0]) == 12
     # ... and are counted against the nominal disk
-    assert int(out1[8][0]) == 13 and int(out1[9][0]) == 1
+    assert int(out1[8][0]) == 1
     assert float(out1[6][0]) == pytest.approx(12 * background)
 
 
@@ -339,7 +341,6 @@ def test_resolution_limit_ignores_one_stray_high_resolution_peak(cell):
         positions=pred.positions[pick],
         intensities=zeros,
         sigmas=zeros,
-        loss_history=torch.zeros(1),
     )
     frame = torch.zeros(SHAPE)
     Indexer(geom, cell)._integrate_result(
@@ -383,7 +384,6 @@ def test_enrich_p_rejects_a_lattice_that_only_explains_its_own_peaks(cell):
             positions=pred.positions[pick],
             intensities=zeros,
             sigmas=zeros,
-            loss_history=torch.zeros(1),
         )
         Indexer(geom, cell)._integrate_result(
             result,

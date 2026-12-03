@@ -26,22 +26,6 @@ def gaussian_kernel_2d(
     return k / k.sum()
 
 
-def gaussian_kernel_1d(
-    size: int,
-    sigma: float,
-    device: Optional[torch.device] = None,
-    dtype: torch.dtype = torch.float32,
-) -> Tensor:
-    # 1D factor of the separable Gaussian; outer(a, a) == gaussian_kernel_2d
-    if size < 1 or size % 2 != 1:
-        raise ValueError("size must be a positive odd integer")
-    if sigma <= 0:
-        raise ValueError("sigma must be > 0")
-    ax = torch.arange(size, dtype=dtype, device=device) - (size - 1) / 2.0
-    g1 = torch.exp(-0.5 * (ax / sigma) ** 2)
-    return g1 / g1.sum()
-
-
 def _separable_1d(kernel: Tensor) -> Tensor:
     # 1D factor of a separable kernel K = outer(a, a): a = K[:, c] / sqrt(K[c, c])
     c = kernel.shape[0] // 2
@@ -66,7 +50,6 @@ def _sep_correlate(x4d: Tensor, a: Tensor, pad_mode: str = "constant") -> Tensor
     return F.conv2d(tc, kc)
 
 
-# cached separable ones-kernels for the box filter, keyed (radius, device, dtype)
 _BOX_KERNEL_CACHE: dict = {}
 
 
@@ -82,12 +65,21 @@ def _box_kernels(radius: int, device: torch.device, dtype):
     return got
 
 
+def _box_sum_pool(xb: Tensor, radius: int) -> Tensor:
+    # the same window sums as two native pooling passes, which skip cuDNN's per-call setup
+    k = 2 * radius + 1
+    t = F.avg_pool2d(xb, (k, 1), stride=1, padding=(radius, 0), divisor_override=1)
+    return F.avg_pool2d(t, (1, k), stride=1, padding=(0, radius), divisor_override=1)
+
+
 @torch.no_grad()
 def _box_sum(x: Tensor, radius: int) -> Tensor:
     # (2r+1)^2 box sum with zero-pad edges, as two 1D ones-convolutions
     if radius < 1:
         return x.clone()
     xb = x.view(1, 1, *x.shape) if x.ndim == 2 else x.unsqueeze(1)
+    if x.is_cuda:
+        return _box_sum_pool(xb, radius).reshape(x.shape)
     kr, kc = _box_kernels(radius, x.device, x.dtype)
     t = F.conv2d(F.pad(xb, (0, 0, radius, radius)), kr)
     t = F.conv2d(F.pad(t, (radius, radius, 0, 0)), kc)

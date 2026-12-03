@@ -73,35 +73,8 @@ def test_background_sum_survives_blob_selection():
     assert float(kept.background_sum[0]) == 3.0
 
 
-def test_peaks_only_gain_falls_back_to_geometry(tmp_path):
-    from probixi.io.db import DuckDBOffloader
-
-    off = DuckDBOffloader(tmp_path / "x.db", {"adu_per_photon": 2.0})
-    assert off._gain() == 2.0
-    assert off._gain(None) == 2.0
-
-
-def test_indexed_gain_prefers_the_value_the_frame_was_processed_with(tmp_path):
-    from probixi.io.db import DuckDBOffloader
-
-    class R:
-        adu_per_photon = 0.671
-
-    off = DuckDBOffloader(tmp_path / "x.db", {"adu_per_photon": 12960.0})
-    assert off._gain(R()) == 0.671  # measured gain wins over the geometry's
-    assert off._gain() == 12960.0
-
-
-def test_gain_rejects_nonsense_values(tmp_path):
-    from probixi.io.db import DuckDBOffloader
-
-    for bad in ({}, {"adu_per_photon": None}, {"adu_per_photon": 0.0}):
-        off = DuckDBOffloader(tmp_path / "x.db", bad)
-        assert off._gain() == 1.0
-
-
-def test_peak_photometry_survives_the_index_peak_cap(geometry_dict, cell):
-    # the cap's topk indices are not in position order; photometry must follow them
+def test_peak_mask_counts_survive_the_index_peak_cap(geometry_dict, cell):
+    # the cap's topk indices are not in position order; the counts must follow them
     from probixi.indexer.indexer import Indexer, SeedConfig
 
     idxr = Indexer(geometry_dict, cell, seed=SeedConfig(max_index_peaks=6))
@@ -109,19 +82,17 @@ def test_peak_photometry_survives_the_index_peak_cap(geometry_dict, cell):
     positions = torch.stack([torch.arange(n).float()] * 2, dim=-1)
     # ascending, so topk keeps the last six, whose indices are not a prefix
     intensities = torch.arange(n).float()
-    bg = intensities * 10.0  # tie each peak's photometry to its intensity
-    npix = intensities + 100.0
-    pos, inten, _, _, out_bg, out_npix, _ = idxr._cap_peak_data(
-        positions, intensities, None, None, bg, npix
+    nmask = intensities + 100.0  # tie each peak's count to its intensity
+    pos, inten, _, _, out_nmask = idxr._cap_peak_data(
+        positions, intensities, None, None, nmask
     )
-    assert len(pos) == 6 and len(out_bg) == 6 and len(out_npix) == 6
-    # every surviving peak still carries its own photometry
-    assert torch.equal(out_bg, inten * 10.0)
-    assert torch.equal(out_npix, inten + 100.0)
+    assert len(pos) == 6 and len(out_nmask) == 6
+    # every surviving peak still carries its own count
+    assert torch.equal(out_nmask, inten + 100.0)
 
 
-def test_peak_photometry_follows_each_peeled_lattice(geometry_dict, cell):
-    # peeling hands the second lattice the residue; each keeps its own photometry
+def test_peak_mask_counts_follow_each_peeled_lattice(geometry_dict, cell):
+    # peeling hands the second lattice the residue; each keeps its own counts
     import sim
 
     from probixi.indexer.indexer import Indexer, RefineConfig, SeedConfig
@@ -148,15 +119,12 @@ def test_peak_photometry_follows_each_peeled_lattice(geometry_dict, cell):
         intensities_by_frame={0: intensities},
         sigmas_by_frame={0: torch.ones(n)},
         weights_by_frame={0: torch.ones(n)},
-        peak_bg_by_frame={0: intensities * 10.0},
-        peak_npix_by_frame={0: intensities + 100.0},
+        peak_nmask_by_frame={0: intensities + 100.0},
     )
     lattices = found.get(0, [])
     assert len(lattices) == 2
     for r in lattices:
-        assert r.peak_background_sum is not None
-        assert len(r.peak_background_sum) == len(r.positions)
-        assert len(r.peak_n_pixels) == len(r.positions)
+        assert r.peak_n_masked is not None
+        assert len(r.peak_n_masked) == len(r.positions)
         # the invariant that a truncating implementation would break
-        assert torch.equal(r.peak_background_sum, r.intensities * 10.0)
-        assert torch.equal(r.peak_n_pixels, r.intensities + 100.0)
+        assert torch.equal(r.peak_n_masked, r.intensities + 100.0)

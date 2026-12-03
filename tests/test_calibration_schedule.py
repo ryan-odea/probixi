@@ -106,14 +106,17 @@ def test_sampled_frames_are_deterministic_spread_and_disjoint():
     assert pipeline(1988, 8)._sample_frame_indices(32) == list(range(8))
 
 
-def test_frames_at_streams_consecutive_indices_in_one_read(monkeypatch):
+def test_frames_at_reads_scattered_indices_in_one_read(monkeypatch):
     p = object.__new__(Probixi)
     requested = []
 
-    def frames(start, stop):
-        requested.append((start, stop))
-        return iter(range(start, stop))
+    def frames(start=None, stop=None, indices=None):
+        requested.append((start, stop, indices))
+        return iter(range(start, stop) if indices is None else indices)
 
     monkeypatch.setattr(p, "frames", frames)
     assert list(p._frames_at([3, 4, 5, 9, 12, 13])) == [3, 4, 5, 9, 12, 13]
-    assert requested == [(3, 6), (9, 10), (12, 14)]
+    assert requested == [(None, None, [3, 4, 5, 9, 12, 13])]
+    requested.clear()
+    assert list(p._frames_at([7, 8, 9])) == [7, 8, 9]
+    assert requested == [(7, 10, None)]

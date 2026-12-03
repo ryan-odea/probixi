@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+import time
+import warnings
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Optional, Sequence, Union
 
@@ -10,7 +12,14 @@ import torch
 from torch.multiprocessing.spawn import spawn
 
 from ..indexer import IntegrateConfig, RefineConfig, SeedConfig
-from ..io import DataLoader, DataOffloader, DuckDBOffloader, is_duckdb_path
+from ..io import (
+    CellParams,
+    DataLoader,
+    DataOffloader,
+    DuckDBOffloader,
+    is_duckdb_path,
+)
+from ..io.db import check_unique_frames
 from ..probixi import Probixi, auto_device
 
 PathLike = Union[str, Path]
@@ -18,7 +27,8 @@ PathLike = Union[str, Path]
 _CHUNK_MARKER = "----- Begin chunk -----"
 _SERIAL_PREFIX = "Image serial number:"
 _STREAM_VERSION_PREFIX = "CrystFEL stream format"
-_DB_DATA_TABLES = ("frames", "crystals", "reflections", "peaks")
+_INT_RADIUS = "--int-radius="
+_DB_DATA_TABLES = ("frames", "crystals", "reflections", "peaks", "calibration")
 _DB_META_TABLES = ("geometry", "panels", "cell", "integration")
 
 __all__ = [
@@ -59,6 +69,16 @@ def resolve_devices(
     out = [torch.device(d) for d in devices]
     if not out:
         raise ValueError("devices must be non-empty")
+    # a worker's set_device needs an index; 'cuda' means the current device
+    if (
+        any(d.type == "cuda" and d.index is None for d in out)
+        and torch.cuda.is_available()
+    ):
+        current = torch.cuda.current_device()
+        out = [
+            torch.device("cuda", current) if d == torch.device("cuda") else d
+            for d in out
+        ]
     return out
 
 
@@ -77,11 +97,26 @@ def _validate_cuda_devices(dev_list: Sequence[torch.device]) -> None:
         )
 
 
+def _header_radii(part: PathLike) -> Optional[str]:
+    part = Path(part)
+    if not part.exists():
+        return None
+    with part.open("r") as fh:
+        for line in fh:
+            if line.startswith(_CHUNK_MARKER):
+                return None
+            if _INT_RADIUS in line:
+                return line.split(_INT_RADIUS, 1)[1].split()[0]
+    return None
+
+
 def merge_streams(part_paths: Sequence[PathLike], output_path: PathLike) -> int:
     """Concatenate per-rank ``.stream`` files in order, renumbering image serials.
 
     The header comes from the first part that has one. Missing and empty parts
-    are skipped.
+    are skipped. Parts that calibrated different integration radii raise a
+    warning, and the header lists the radii of every part after the
+    ``--int-radius`` line of the first.
 
     Returns
     -------
@@ -90,6 +125,19 @@ def merge_streams(part_paths: Sequence[PathLike], output_path: PathLike) -> int:
     """
     serial = 0
     header_written = False
+    radii = {str(p): _header_radii(p) for p in part_paths}
+    radii = {k: v for k, v in radii.items() if v is not None}
+    mixed = len(set(radii.values())) > 1
+    if mixed:
+        warnings.warn(
+            "The parts calibrated different integration radii ("
+            + "; ".join(f"{Path(k).name}: {v}" for k, v in radii.items())
+            + "). A stream header holds one --int-radius, and the joined header "
+            "keeps the radii of the first part. Merging programs that rebuild "
+            "the noise from the header use the wrong disk for the other parts. "
+            "Write a .db output, which stores the pixel count of each disk.",
+            stacklevel=2,
+        )
     with Path(output_path).open("w") as out:
         for p in part_paths:
             part = Path(p)
@@ -104,8 +152,13 @@ def merge_streams(part_paths: Sequence[PathLike], output_path: PathLike) -> int:
                     if line.startswith(_CHUNK_MARKER):
                         in_chunks = True
                     if not in_chunks:
-                        if not header_written and has_header:  # header from first part
+                        if not header_written and has_header:
                             out.write(line)
+                            if mixed and _INT_RADIUS in line:
+                                for k, v in radii.items():
+                                    out.write(
+                                        f"probixi part radii {Path(k).name}: {v}\n"
+                                    )
                         continue
                     if line.startswith(_SERIAL_PREFIX):
                         serial += 1
@@ -117,11 +170,15 @@ def merge_streams(part_paths: Sequence[PathLike], output_path: PathLike) -> int:
     return serial
 
 
-def merge_dbs(part_paths: Sequence[PathLike], output_path: PathLike) -> int:
+def merge_dbs(
+    part_paths: Sequence[PathLike],
+    output_path: PathLike,
+) -> int:
     # union of the parts; metadata from the first readable one; returns frames indexed
     import duckdb
 
     from ..io import db as _db
+    from ..io.errmodel import calibrate_error_model
 
     out = Path(output_path)
     out.unlink(missing_ok=True)
@@ -148,12 +205,8 @@ def merge_dbs(part_paths: Sequence[PathLike], output_path: PathLike) -> int:
                     conn.execute(f"INSERT INTO {tbl} SELECT * FROM {alias}.{tbl}")
             finally:
                 conn.execute(f"DETACH {alias}")
-        conn.execute(  # serials renumbered in frame order across the parts
-            "UPDATE frames SET serial = r.rn FROM ("
-            "  SELECT frame_id, row_number() OVER (ORDER BY frame_index) AS rn"
-            "  FROM frames WHERE serial IS NOT NULL"
-            ") AS r WHERE frames.frame_id = r.frame_id"
-        )
+        _db.calibrate_model_variance(conn)
+        calibrate_error_model(conn)
         conn.execute(_db._INDEXES)
         row = conn.execute("SELECT COUNT(*) FROM frames WHERE indexed").fetchone()
         n_indexed = row[0] if row else 0
@@ -167,8 +220,11 @@ class BlockConfig:
     """Settings for one rank's block of a data-parallel run.
 
     ``start`` and ``stop`` span the whole run, and each rank indexes a
-    contiguous, balanced block of it. ``calibration_seed`` seeds calibration on
-    every rank, so all ranks calibrate identically. ``threads`` caps the CPU
+    contiguous, balanced block of it. ``calibration_file``, when set, holds a
+    calibrated :class:`Probixi` saved with :func:`torch.save`, which every rank
+    loads onto its device in place of calibrating. Otherwise
+    ``calibration_seed`` seeds calibration on every rank, so all ranks
+    calibrate identically. ``threads`` caps the CPU
     threads of each worker. ``db`` writes DuckDB parts instead of ``.stream``
     parts. The other fields take their meaning from :func:`run_data_parallel`.
     """
@@ -188,7 +244,7 @@ class BlockConfig:
     calibration_seed: int = 0
     seed_frames: int = 32
     random_seed: int = 1988
-    target_noise_peaks: Optional[float] = 5.0
+    target_noise_peaks: Union[float, str, None] = 5.0
     noise_mode: str = "online"
     warmup_frames: int = 16
     noise_decay: float = 1.0
@@ -200,9 +256,78 @@ class BlockConfig:
     enrich_alpha: float = 1e-3
     cell_calibrate: bool = True
     cell_calibrate_after: int = 200
+    accelerated_calibration: bool = True
     threads: Optional[int] = None
     quiet: bool = False
     db: bool = False
+    calibration_file: Optional[str] = None
+
+
+_WORKER_RESERVE = (
+    1 << 30
+)  # bytes per worker for its CUDA context and library workspaces
+MIN_FRAMES_PER_WORKER = 2000  # frames auto gives each worker at least
+WARM_FRAMES = 500  # frames before a block folded into its noise model
+WARM_RUNS = 20  # contiguous runs the warm-up frames of a long prefix are read in
+CELL_STEP = 32  # frames of each rank between two poolings of the lattices
+CELL_FRAMES = 1500  # frames of each rank after which the pooling ends
+
+
+def _warm_indices(start: int, lo: int) -> list[int]:
+    # the whole prefix, else runs spread over it that end at each twentieth
+    span = lo - start
+    if span <= WARM_FRAMES:
+        return list(range(start, lo))
+    run = WARM_FRAMES // WARM_RUNS
+    return [
+        start + (j + 1) * span // WARM_RUNS - run + i
+        for j in range(WARM_RUNS)
+        for i in range(run)
+    ]
+
+
+def _warm_noise(p, lo: int, cfg) -> int:
+    # a block starts from the noise model a single run would have: every frame before it
+    if (
+        lo <= cfg.start
+        or cfg.noise_mode != "online"
+        or cfg.recalibrate_every is not None
+    ):
+        return 0
+    idx = _warm_indices(cfg.start, lo)
+    nm = p.noise
+    stats = (nm.pixel, nm.rotational, nm.panel)
+    before = [int(s.n_) for s in stats]
+    host = nm._n_host
+    floor = p.blank_frame_floor
+    for frame in p.frames(indices=idx):
+        if floor is None or p._frame_level(frame) >= floor:
+            p._update_noise(frame)
+    w = (lo - cfg.start) / len(idx)
+    if w > 1:
+        # the sample stands for the whole prefix: its count scales, its variance stays
+        for s, n0 in zip(stats, before):
+            n1 = int(s.n_)
+            n = n0 + round((n1 - n0) * w)
+            if s.decay == 1.0 and n1 > 1:
+                s.M2_.mul_((n - 1) / (n1 - 1))
+            s.n_.fill_(n)
+        nm._n_host = host + round((nm._n_host - host) * w)
+    return len(idx)
+
+
+def _workers_that_fit(
+    dev: torch.device, n_devices: int, n_frames: int
+) -> tuple[int, int, int, int]:
+    # the smallest of the memory, two-cores-per-worker and frames-per-worker bounds
+    by_cores = max(1, usable_cpus() // (2 * n_devices))
+    by_frames = max(1, n_frames // (MIN_FRAMES_PER_WORKER * n_devices))
+    if dev is None or dev.type != "cuda":
+        return 1, 1, by_cores, by_frames
+    free, _ = torch.cuda.mem_get_info(dev)
+    need = 2 * torch.cuda.max_memory_reserved(dev) + _WORKER_RESERVE
+    by_memory = max(1, free // need)
+    return min(by_memory, by_cores, by_frames), by_memory, by_cores, by_frames
 
 
 def _part_path(output: PathLike, rank: int) -> Path:
@@ -215,20 +340,22 @@ def _remove_part(part: PathLike) -> None:
     Path(f"{part}.wal").unlink(missing_ok=True)
 
 
-def run_block(
-    rank: int,
-    world_size: int,
-    device: Union[str, torch.device],
-    cfg: BlockConfig,
-    part_path: PathLike,
-) -> dict:
-    # cap threads before any torch work, or co-resident workers oversubscribe the CPU
-    if cfg.threads is not None and cfg.threads > 0:
-        torch.set_num_threads(cfg.threads)
-    dev = torch.device(device)
-    if dev.type == "cuda":
-        torch.cuda.set_device(dev)
+def usable_cpus() -> int:
+    # cores this process may use: the affinity mask (Slurm, taskset), else every core
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except AttributeError:
+        return max(1, os.cpu_count() or 1)
 
+
+def cap_torch_threads(limit: Optional[int] = None) -> int:
+    # torch starts one thread per core of the node, more than a shared node allocates
+    n = min(torch.get_num_threads(), limit if limit and limit > 0 else usable_cpus())
+    torch.set_num_threads(n)
+    return n
+
+
+def _calibrated(dev: torch.device, cfg: BlockConfig) -> Probixi:
     p = Probixi(
         list_file=cfg.list_file,
         geometry_file=cfg.geometry_file,
@@ -248,6 +375,7 @@ def run_block(
         peak_size_max=cfg.peak_size_max,
         cell_calibrate=cfg.cell_calibrate,
         cell_calibrate_after=cfg.cell_calibrate_after,
+        accelerated_calibration=cfg.accelerated_calibration,
     )
     if p.indexer is None:
         raise RuntimeError("multi-GPU indexing requires a cell_file")
@@ -255,15 +383,51 @@ def run_block(
     with torch.random.fork_rng(devices=[dev.index or 0] if dev.type == "cuda" else []):
         torch.manual_seed(cfg.calibration_seed)
         p.calibrate(n_seed=cfg.seed_frames, target_noise_peaks=cfg.target_noise_peaks)
+    return p
+
+
+def run_block(
+    rank: int,
+    world_size: int,
+    device: Union[str, torch.device],
+    cfg: BlockConfig,
+    part_path: PathLike,
+    times: Optional[dict] = None,
+) -> dict:
+    times = dict(times or {}, start=time.time())
+    # cap threads before any torch work, or co-resident workers oversubscribe the CPU
+    if cfg.threads is not None and cfg.threads > 0:
+        torch.set_num_threads(cfg.threads)
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        torch.cuda.set_device(dev)
+    if cfg.calibration_file is None:
+        p = _calibrated(dev, cfg)
+    else:
+        p = torch.load(cfg.calibration_file, map_location=dev, weights_only=False)
+        p.device = p.indexer.device = dev
+    times["loaded"] = time.time()
 
     lo, hi = block_bounds(cfg.start, cfg.stop, rank, world_size)
     if not cfg.quiet:
         print(
             f"[rank {rank}/{world_size}] device={dev} frames [{lo}, {hi})", flush=True
         )
+    if cfg.calibration_file is not None and _warm_noise(p, lo, cfg):
+        times["warmed"] = time.time()
+    pool = (
+        _CellPool(p, cfg.calibration_file, rank, world_size)
+        if cfg.calibration_file is not None and world_size > 1
+        else None
+    )
+
+    def timed(frames):
+        for frame in frames:
+            times.setdefault("frame", time.time())
+            yield frame
 
     stream = p.index_frame_stream(
-        p.frames(start=lo, stop=hi),
+        timed(p.frames(start=lo, stop=hi)),
         batch_size=cfg.batch_size,
         start_index=lo,
         recalibrate_every=cfg.recalibrate_every,
@@ -283,23 +447,34 @@ def run_block(
         offloader = DuckDBOffloader
         # each rank backfills only its own block's non-indexed frames
         offload_kwargs["frame_range"] = (lo, hi)
+        offload_kwargs["calibration"] = lambda: p.calibration_summary
+        offload_kwargs["rank"] = rank
+        offload_kwargs["calibrate_model_var"] = False
     else:
         offloader = DataOffloader
-    n_cellcal = 0
-    with offloader(part_path, **offload_kwargs) as off:
-        for result in stream:
-            off.write(result)
-            n += bool(result.crystals)
-            while n_cellcal < len(p.cell_calibrations):
-                if not cfg.quiet:
-                    from ..cli import format_cell_calibration
+    n_cellcal = len(p.cell_calibrations)
+    try:
+        with offloader(part_path, **offload_kwargs) as off:
+            for result in stream:
+                times.setdefault("result", time.time())
+                off.write(result)
+                n += bool(result.crystals)
+                if pool is not None:
+                    pool.add(result, stream.stats.frames)
+                while n_cellcal < len(p.cell_calibrations):
+                    if not cfg.quiet:
+                        from ..cli import format_cell_calibration
 
-                    print(
-                        f"[rank {rank}/{world_size}] "
-                        + format_cell_calibration(p.cell_calibrations[n_cellcal]),
-                        flush=True,
-                    )
-                n_cellcal += 1
+                        print(
+                            f"[rank {rank}/{world_size}] "
+                            + format_cell_calibration(p.cell_calibrations[n_cellcal]),
+                            flush=True,
+                        )
+                    n_cellcal += 1
+    finally:
+        if pool is not None:
+            pool.close()
+            times["pooled"] = pool.waited
 
     stats = {
         "rank": rank,
@@ -310,6 +485,7 @@ def run_block(
         "hits": stream.stats.hits,
         "indexed": n,
         "crystals": stream.stats.crystals,
+        "times": _startup(times, stream.stats.frames),
     }
     Path(f"{part_path}.stats.json").write_text(json.dumps(stats))
     if not cfg.quiet:
@@ -318,17 +494,198 @@ def run_block(
             f"{stats['hits']} hits, {n} indexed",
             flush=True,
         )
+        print(
+            f"[rank {rank}/{world_size}] start-up "
+            + ", ".join(f"{k} {v:.1f} s" for k, v in stats["times"].items()),
+            flush=True,
+        )
     return stats
 
 
-def _spawn_entry(
-    rank: int,
-    world_size: int,
-    devices: list[torch.device],
+def _mps_running() -> bool:
+    # the control pipe of a CUDA MPS daemon this process would connect to
+    pipe = os.environ.get("CUDA_MPS_PIPE_DIRECTORY", "/tmp/nvidia-mps")
+    return Path(pipe, "control").exists()
+
+
+def _cell_path(calibration_file: str, rank: Optional[int] = None) -> Path:
+    # the cell rank 0 decides on, or the lattices one later rank reports
+    tail = "cell.json" if rank is None else f"cell.{rank}.json"
+    return Path(f"{calibration_file}.{tail}")
+
+
+def _drop_cell_files(calibration: Path) -> None:
+    for f in calibration.parent.glob(f"{calibration.name}.cell*"):
+        f.unlink(missing_ok=True)
+
+
+def _put(path: Path, state: dict) -> None:
+    partial = path.with_name(path.name + ".partial")
+    partial.write_text(json.dumps(state))
+    partial.replace(path)
+
+
+def _poll(look, path: Path, every: float = 0.01):
+    # what look finds at path, asked again until it finds something
+    deadline = time.time() + CALIBRATION_WAIT
+    while time.time() < deadline:
+        found = look()
+        if found is not None:
+            return found
+        time.sleep(every)
+    raise TimeoutError(f"nothing usable arrived at {path}")
+
+
+def _take(path: Path, ready) -> dict:
+    def look() -> Optional[dict]:
+        try:
+            state = json.loads(path.read_text())
+        except FileNotFoundError:
+            return None
+        return state if ready(state) else None
+
+    return _poll(look, path)
+
+
+class _CellPool:
+    # one re-centring fed by every rank; the ranks meet every CELL_STEP frames, so
+    # which frames see which cell depends on frame counts alone, never on timing
+
+    def __init__(self, p, calibration_file: str, rank: int, world_size: int):
+        self.p, self.file, self.rank, self.world = p, calibration_file, rank, world_size
+        self.left = p.cell_calibrate_rounds if p.cell_calibrate else 0
+        p.cell_calibrate_rounds = 0
+        self.k = self.applied = 0
+        self.cells: list[list[float]] = []
+        self.pending: list[CellParams] = []
+        self.finished: set[int] = set()
+        self.waited = 0.0
+
+    def add(self, result, frames: int) -> None:
+        if not self.left:
+            return
+        alpha = self.p.cell_calibrate_alpha
+        self.cells.extend(
+            [c.cell.a, c.cell.b, c.cell.c, c.cell.alpha, c.cell.beta, c.cell.gamma]
+            for c in result.crystals
+            if c.enrich_p is not None and c.enrich_p <= alpha
+        )
+        if frames % CELL_STEP == 0:
+            began = time.time()
+            self.k += 1
+            if self.rank:
+                self._report()
+            else:
+                self._decide(frames >= CELL_FRAMES)
+            self.waited += time.time() - began
+
+    def close(self) -> None:
+        # a rank that ends early leaves the pool without holding the others up
+        if not self.left:
+            return
+        self.left = 0
+        if self.rank:
+            _put(_cell_path(self.file, self.rank), {"cells": self.cells, "done": True})
+        else:
+            self._publish()
+
+    def _report(self) -> None:
+        cells, self.cells = self.cells, []
+        _put(_cell_path(self.file, self.rank), {"k": self.k, "cells": cells})
+        said = _take(
+            _cell_path(self.file), lambda d: not d["rounds"] or d["k"] >= self.k
+        )
+        if said["applied"] > self.applied:
+            if self.p._cell_origin is None:
+                self.p._cell_origin = self.p.indexer.target_cell
+            self.p.indexer.set_target_cell(CellParams(*said["cell"]))
+        self.applied, self.left = said["applied"], said["rounds"]
+
+    def _decide(self, last: bool) -> None:
+        pooled, self.cells = self.cells, []
+        for r in range(1, self.world):
+            if r in self.finished:
+                continue
+            heard = _take(
+                _cell_path(self.file, r),
+                lambda d: d.get("done") or d["k"] == self.k,
+            )
+            pooled += heard["cells"]
+            if heard.get("done"):
+                self.finished.add(r)
+        self.pending += [CellParams(*c) for c in pooled]
+        if len(self.pending) >= self.p.cell_calibrate_after:
+            self.p._recalibrate_cell(self.pending)
+            self.applied += self.p.cell_calibrations[-1].applied
+            self.pending = []
+            self.left -= 1
+        if last:
+            self.left = 0
+        self._publish()
+
+    def _publish(self) -> None:
+        c = self.p.indexer.target_cell
+        _put(
+            _cell_path(self.file),
+            {
+                "k": self.k,
+                "cell": [c.a, c.b, c.c, c.alpha, c.beta, c.gamma],
+                "applied": self.applied,
+                "rounds": self.left,
+            },
+        )
+
+
+def _startup(times: dict, frames: int) -> dict:
+    # seconds spent in each step from the spawn to the first result, then the rest
+    steps = (
+        ("imports", "spawned", "entered"),
+        ("cuda context", "entered", "context"),
+        ("waiting for calibration", "context", "go"),
+        ("calibration load", "start", "loaded"),
+        ("noise warm-up", "loaded", "warmed"),
+        ("first frame", "warmed" if "warmed" in times else "loaded", "frame"),
+        ("first result", "frame", "result"),
+    )
+    out = {k: times[b] - times[a] for k, a, b in steps if a in times and b in times}
+    end = time.time()
+    if "result" in times:
+        out[f"remaining {frames} frames"] = end - times["result"]
+    if times.get("pooled"):
+        out["of which pooling the cell"] = times["pooled"]
+    return out
+
+
+def _slot_entry(
+    slot: int,
+    slots: list[torch.device],
     cfg: BlockConfig,
     output: str,
+    go,
+    plan,
+    size,
+    threads,
+    spawned: float,
 ) -> None:
-    run_block(rank, world_size, devices[rank], cfg, _part_path(output, rank))
+    # set up while the parent calibrates, then take a rank or stand down
+    entered = time.time()
+    dev = slots[slot]
+    if dev.type == "cuda":
+        torch.cuda.set_device(dev)
+        torch.zeros(1, device=dev)
+    ready = time.time()
+    go.wait()
+    if plan[slot] < 0:
+        return
+    if threads.value > 0:
+        cfg.threads = threads.value
+    times = {
+        "spawned": spawned,
+        "entered": entered,
+        "context": ready,
+        "go": time.time(),
+    }
+    run_block(plan[slot], size.value, dev, cfg, _part_path(output, plan[slot]), times)
 
 
 def run_data_parallel(
@@ -349,7 +706,7 @@ def run_data_parallel(
     recalibrate_every: Optional[int] = None,
     seed_frames: int = 32,
     random_seed: int = 1988,
-    target_noise_peaks: Optional[float] = 5.0,
+    target_noise_peaks: Union[float, str, None] = 5.0,
     noise_mode: str = "online",
     warmup_frames: int = 16,
     noise_decay: float = 1.0,
@@ -361,15 +718,24 @@ def run_data_parallel(
     enrich_alpha: float = 1e-3,
     cell_calibrate: bool = True,
     cell_calibrate_after: int = 200,
+    accelerated_calibration: bool = True,
     threads_per_worker: Optional[int] = None,
+    workers_per_gpu: Union[int, str] = 1,
     keep_parts: bool = False,
     quiet: bool = False,
 ) -> Path:
     """Index a run across several devices of one node and merge the outputs.
 
-    Each device runs in its own process: it calibrates on the same seed frames
-    as every other device, then indexes a contiguous block of frames. The parts
-    are merged into ``output`` in frame order. A single device runs inline.
+    Calibration runs once, in the calling process on the first device, and is
+    saved beside the parts. Each worker updates the online noise model on the
+    500 frames before its block, which a single run would have seen there, and
+    so finds as many peaks at the start of its block. Each device runs
+    in its own process, started before the calibration, whose imports and CUDA
+    set-up overlap it. The process then loads the calibration and indexes a
+    contiguous block of frames, and prints the time each start-up step took. A
+    device may be listed more than once to run several workers on it. The
+    parts are merged into ``output`` in frame order. A single device runs
+    inline.
     Parameters not listed below take their meaning and default from
     :class:`Probixi`, :meth:`Probixi.calibrate`, and
     :meth:`Probixi.index_frame_stream`.
@@ -388,12 +754,27 @@ def run_data_parallel(
         Frame range of the whole run, start inclusive and stop exclusive.
     seed_frames : int, default 32
         Seed frames for calibration, ``n_seed`` of :meth:`Probixi.calibrate`.
+    target_noise_peaks : float, "auto" or None, default 5.0
+        Noise budget of :meth:`Probixi.calibrate`. ``"auto"`` scales the budget
+        with the valid pixels. None skips the threshold calibration and keeps
+        ``mf_threshold``.
+    panel : str, default "0"
+        Panel name for peaks outside every geometry panel, as for
+        :class:`DataOffloader`.
     enrich_gate : bool, default False
         Keep only lattices whose chance probability ``enrich_p`` is at most
         ``enrich_alpha``.
+    enrich_alpha : float, default 1e-3
+        Threshold of ``enrich_gate``; ignored without it.
     threads_per_worker : int, optional
         CPU threads per worker. With several devices the default divides the
         CPU count between them.
+    workers_per_gpu : int or "auto", default 1
+        Workers on each listed device. ``"auto"`` starts, on every CUDA device,
+        as many as fit in the free memory left after calibration, taking twice
+        the calibration's peak memory plus 1 GiB per worker, at most one worker
+        per two CPU cores, and at most one worker per 2000 frames. A CPU or MPS
+        device keeps one worker.
     keep_parts : bool, default False
         Keep the per-device parts after the merge.
     quiet : bool, default False
@@ -406,14 +787,20 @@ def run_data_parallel(
     """
     dev_list = resolve_devices(devices)
     _validate_cuda_devices(dev_list)
+    auto = workers_per_gpu == "auto"
+    if not auto:
+        dev_list = [d for d in dev_list for _ in range(int(workers_per_gpu))]
     world = len(dev_list)
-    if threads_per_worker is None and world > 1:
-        threads_per_worker = max(1, (os.cpu_count() or world) // world)
+    given_threads = threads_per_worker
+    if threads_per_worker is None and (world > 1 or auto):
+        threads_per_worker = max(1, usable_cpus() // world)
 
     # resolve the absolute frame range once (metadata-only scan)
     loader = DataLoader(list_file, geometry_file=geometry_file, cell_file=cell_file)
     if loader.metadata.cell is None:
         raise RuntimeError("multi-GPU indexing requires a cell_file")
+    if is_duckdb_path(output):
+        check_unique_frames(loader.metadata.files)
     n_frames = loader.metadata.n_frames
     lo = int(start) if start is not None else 0
     hi = int(stop) if stop is not None else n_frames
@@ -447,24 +834,96 @@ def run_data_parallel(
         enrich_alpha=enrich_alpha,
         cell_calibrate=cell_calibrate,
         cell_calibrate_after=cell_calibrate_after,
+        accelerated_calibration=accelerated_calibration,
         threads=threads_per_worker,
         quiet=quiet,
         db=is_duckdb_path(output),
     )
 
-    part_paths = [_part_path(output, r) for r in range(world)]
-    for part in part_paths:  # drop stale parts from a previous run
-        _remove_part(part)
-    if world == 1:
-        # inline: no process overhead, and works for a single cpu/mps device
-        run_block(0, 1, dev_list[0], cfg, part_paths[0])
-    else:
-        spawn(
-            _spawn_entry,
-            args=(world, dev_list, cfg, str(output)),
-            nprocs=world,
-            join=True,
+    calibration = Path(f"{output}.calibration.pt")
+    calibration.unlink(missing_ok=True)
+    _drop_cell_files(calibration)
+    cuda = dev_list[0].type == "cuda"
+    shared = world > 1 or auto
+    # workers start now, so their imports and CUDA set-up overlap the calibration
+    bounds = _workers_that_fit(None, world, hi - lo)[2:]
+    slots = [d for d in dev_list for _ in range(min(bounds) if auto and cuda else 1)]
+    early = shared and len(slots) > 1
+    if early:
+        ctx = torch.multiprocessing.get_context("spawn")
+        go = ctx.Event()
+        plan = ctx.Array("i", [-1] * len(slots), lock=False)
+        size = ctx.Value("i", 0, lock=False)
+        threads = ctx.Value("i", 0, lock=False)
+        cfg.calibration_file = str(calibration)
+        pool = spawn(
+            _slot_entry,
+            args=(slots, cfg, str(output), go, plan, size, threads, time.time()),
+            nprocs=len(slots),
+            join=False,
         )
+    try:
+        if shared:
+            # the worker thread count keeps CPU reductions in the order a rank would use
+            if cfg.threads is not None and cfg.threads > 0:
+                torch.set_num_threads(cfg.threads)
+            if cuda:
+                torch.cuda.set_device(dev_list[0])
+                torch.cuda.reset_peak_memory_stats(dev_list[0])
+            p = _calibrated(dev_list[0], cfg)
+            torch.save(p, calibration)
+            del p
+            if cuda:
+                torch.cuda.empty_cache()
+            cfg.calibration_file = str(calibration)
+        if auto:
+            n, by_memory, by_cores, by_frames = _workers_that_fit(
+                dev_list[0], world, hi - lo
+            )
+            if not quiet:
+                print(
+                    f"{n} worker(s) per device: free memory fits {by_memory}, "
+                    f"{usable_cpus()} cores fit {by_cores}, {hi - lo} frames fit "
+                    f"{by_frames} at {MIN_FRAMES_PER_WORKER} each",
+                    flush=True,
+                )
+            dev_list = [d for d in dev_list for _ in range(n)]
+            world = len(dev_list)
+            if given_threads is None:
+                cfg.threads = max(1, usable_cpus() // world)
+
+        if cuda and world > len(set(dev_list)) and not _mps_running():
+            warnings.warn(
+                f"{world} workers share {len(set(dev_list))} CUDA device(s) and no "
+                "CUDA MPS daemon is running, so their kernels take turns on the GPU. "
+                "Start nvidia-cuda-mps-control -d before the run; see 'Several "
+                "workers on one GPU' in the getting-started guide.",
+                stacklevel=2,
+            )
+        part_paths = [_part_path(output, r) for r in range(world)]
+        for part in part_paths:  # drop stale parts from a previous run
+            _remove_part(part)
+        if early:
+            # the first slots of each device take the ranks, the rest stand down
+            seen: dict[str, int] = {}
+            for i, d in enumerate(slots):
+                k = seen.get(str(d), 0)
+                if k < dev_list.count(d):
+                    plan[i] = sum(1 for x in plan if x >= 0)
+                seen[str(d)] = k + 1
+            size.value, threads.value = world, cfg.threads or 0
+            go.set()
+            while not pool.join():
+                pass
+        else:
+            # inline: no process overhead, and works for a single cpu/mps device
+            run_block(0, 1, dev_list[0], cfg, part_paths[0])
+    except BaseException:
+        if early and not go.is_set():
+            go.set()
+            while not pool.join():
+                pass
+        raise
 
     merge = merge_dbs if cfg.db else merge_streams
     merge(part_paths, output)
@@ -485,6 +944,8 @@ def run_data_parallel(
     if not keep_parts:
         for part in part_paths:
             _remove_part(part)
+        calibration.unlink(missing_ok=True)
+        _drop_cell_files(calibration)
     return Path(output)
 
 
@@ -522,8 +983,13 @@ def run_block_from_env(cfg: BlockConfig, output: PathLike) -> dict:
 
     Notes
     -----
-    No rank merges the parts. Once every part exists on a shared filesystem,
-    merge them with :func:`merge_streams`, or with
+    Rank 0 calibrates once and saves the result beside the output as
+    ``<output>.calibration.<run>.pt``, named by the Slurm job and step or the
+    torchrun run ID. The other ranks wait for it, load it and warm their noise
+    model on the frames before their block. They then wait for the cell rank 0
+    re-centres during its first frames, saved as ``<calibration>.cell.json``.
+    Without a run ID every rank calibrates on its own. No rank merges the parts. Once every part exists on a
+    shared filesystem, merge them with :func:`merge_streams`, or with
     ``probixi.tools.multigpu.merge_dbs`` when ``cfg.db`` is set.
     """
     rank = _env_int("RANK", "SLURM_PROCID", default=0) or 0
@@ -534,4 +1000,34 @@ def run_block_from_env(cfg: BlockConfig, output: PathLike) -> dict:
         if torch.cuda.is_available()
         else torch.device("cpu")
     )
-    return run_block(rank, world, device, cfg, _part_path(output, rank))
+    times = None
+    run = _run_id()
+    if world > 1 and run is not None and cfg.calibration_file is None:
+        shared = Path(f"{output}.calibration.{run}.pt")
+        times = {"context": time.time()}
+        if rank == 0:
+            # the thread count keeps CPU reductions in the order every rank uses
+            if cfg.threads is not None and cfg.threads > 0:
+                torch.set_num_threads(cfg.threads)
+            if device.type == "cuda":
+                torch.cuda.set_device(device)
+            partial = shared.with_name(shared.name + ".partial")
+            torch.save(_calibrated(device, cfg), partial)
+            partial.replace(shared)
+        else:
+            _poll(lambda: shared.exists() or None, shared, every=1.0)
+        times["go"] = time.time()
+        cfg = replace(cfg, calibration_file=str(shared))
+    return run_block(rank, world, device, cfg, _part_path(output, rank), times)
+
+
+CALIBRATION_WAIT = 3600  # seconds a rank waits for another rank's file
+
+
+def _run_id() -> Optional[str]:
+    # one name per launch, so a later launch never loads an earlier calibration
+    job = os.environ.get("SLURM_JOB_ID")
+    if job is not None:
+        return f"{job}.{os.environ.get('SLURM_STEP_ID', '0')}"
+    run = os.environ.get("TORCHELASTIC_RUN_ID")
+    return None if run in (None, "", "none") else run

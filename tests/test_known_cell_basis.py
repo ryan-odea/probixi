@@ -44,11 +44,18 @@ def test_known_cell_candidate_preserves_basis(geometry_dict, device, angles):
         soft_score=A.new_tensor([6]),
         indexed=torch.ones((1, 6), dtype=torch.bool, device=device),
         hkl=hkl[None],
-        history=A.new_zeros(1),
     )
-    r = idx._build_indexing_result(
-        rr, frame_index=0, n_peaks=6, positions=A.new_zeros((6, 2))
+    frame = dict(
+        result=rr,
+        frame_index=0,
+        n_peaks=6,
+        positions=A.new_zeros((6, 2)),
+        intensities=None,
+        sigmas=None,
+        q=None,
+        peak_nmask=None,
     )
+    r = idx._build_indexing_results([frame])[0]
     assert r is not None
     assert torch.allclose(r.U @ r.B, r.A, atol=atol)
     assert torch.allclose(r.B, B, atol=atol)
