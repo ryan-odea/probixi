@@ -526,3 +526,12 @@ def test_auto_workers_on_the_cpu_calibrate_once_and_run_inline(tmp_path, monkeyp
     )
     assert calls == [1]
     assert out.is_file() and not Path(f"{out}.calibration.pt").exists()
+
+
+def test_an_mps_daemon_is_found_by_its_control_pipe(tmp_path, monkeypatch):
+    from probixi.tools import multigpu
+
+    monkeypatch.setenv("CUDA_MPS_PIPE_DIRECTORY", str(tmp_path))
+    assert not multigpu._mps_running()
+    (tmp_path / "control").touch()
+    assert multigpu._mps_running()

@@ -54,12 +54,27 @@ The device defaults to `auto`, which picks CUDA, then Apple MPS, then CPU.
 | `--start`, `--stop` | Frame range, start inclusive and stop exclusive. |
 | `--device` | Torch device, for example `cuda`, `cuda:1`, `mps`, or `cpu`. |
 | `--gpus N`, `--devices` | Split the run into contiguous blocks across N GPUs, or an explicit device list, and merge the outputs in order. Calibration runs once, and every worker starts from it. |
-| `--workers-per-gpu` | Workers on each device, `1` by default. `auto` starts as many as fit in the free GPU memory after calibration, at most one per two CPU cores and one per 2000 frames. The workers start while the calibration runs, and each first updates its noise model on the frames before its block, which a single run would have seen by then. A prefix of more than 500 frames is sampled in 20 runs of 25 frames spread across it, and the sample is weighted as the whole prefix. The later workers then wait for the cell that the first worker re-centres during its first frames, at most 1500 of them. |
+| `--workers-per-gpu` | Workers on each device, `1` by default. `auto` starts as many as fit in the free GPU memory after calibration, at most one per two CPU cores and one per 2000 frames. The workers start while the calibration runs, and each first updates its noise model on the frames before its block, which a single run would have seen by then. A prefix of more than 500 frames is sampled in 20 runs of 25 frames spread across it, and the sample is weighted as the whole prefix. The later workers then wait for the cell that the first worker re-centres during its first frames, at most 1500 of them. Several workers on one CUDA device need a CUDA MPS daemon, described below. |
 | `--threads-per-worker` | CPU threads per GPU worker. |
 | `--panel` | Panel name for peaks that fall outside every geometry panel. Default `0`. |
 | `--gif` | Write an animation of the noise model over the first `--seed-frames` frames of the run. |
 | `--render`, `--render-out` | Draw one frame (an index, `filename//event`, or `filename tag-N//`) with its peaks and predicted reflections. |
 | `-q`, `--quiet` | Suppress the progress line. |
+
+### Several workers on one GPU
+
+Processes that share a CUDA device take turns on it unless a CUDA Multi-Process Service (MPS) daemon runs. On one GH200, four workers processed 64 frames per second without the daemon and 116 with it, with identical results. `probixi` warns when workers share a device and it finds no daemon. Start the daemon before the run and stop it afterwards.
+
+```bash
+export CUDA_MPS_PIPE_DIRECTORY=/tmp/mps_$SLURM_JOB_ID/pipe
+export CUDA_MPS_LOG_DIRECTORY=/tmp/mps_$SLURM_JOB_ID/log
+mkdir -p "$CUDA_MPS_PIPE_DIRECTORY" "$CUDA_MPS_LOG_DIRECTORY"
+nvidia-cuda-mps-control -d
+probixi -i files.lst -g detector.geom -p sample.cell -o run.duckdb --device cuda --workers-per-gpu 7
+echo quit | nvidia-cuda-mps-control
+```
+
+Both directories belong on a disk of the node, because the control pipe is a socket. The daemon numbers the devices it was started with from 0. A daemon started with `CUDA_VISIBLE_DEVICES=2` serves that GPU as device 0, and `probixi` must then run with `CUDA_VISIBLE_DEVICES=0`. A daemon started without `CUDA_VISIBLE_DEVICES` keeps the numbering of the node.
 
 ## Run diagnostics
 

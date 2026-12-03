@@ -511,6 +511,12 @@ def run_block(
     return stats
 
 
+def _mps_running() -> bool:
+    # the control pipe of a CUDA MPS daemon this process would connect to
+    pipe = os.environ.get("CUDA_MPS_PIPE_DIRECTORY", "/tmp/nvidia-mps")
+    return Path(pipe, "control").exists()
+
+
 def _cell_path(calibration_file: str) -> Path:
     return Path(f"{calibration_file}.cell.json")
 
@@ -792,6 +798,14 @@ def run_data_parallel(
             if given_threads is None:
                 cfg.threads = max(1, usable_cpus() // world)
 
+        if cuda and world > len(set(dev_list)) and not _mps_running():
+            warnings.warn(
+                f"{world} workers share {len(set(dev_list))} CUDA device(s) and no "
+                "CUDA MPS daemon is running, so their kernels take turns on the GPU. "
+                "Start nvidia-cuda-mps-control -d before the run; see 'Several "
+                "workers on one GPU' in the getting-started guide.",
+                stacklevel=2,
+            )
         part_paths = [_part_path(output, r) for r in range(world)]
         for part in part_paths:  # drop stale parts from a previous run
             _remove_part(part)

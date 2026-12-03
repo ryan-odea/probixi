@@ -251,7 +251,8 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     callback=_auto_or_positive_int,
     help="Indexing workers on each device, or auto for as many as fit the free "
     "GPU memory, two CPU cores and 2000 frames each. Calibration runs once for "
-    "all of them.",
+    "all of them. Workers that share a CUDA device need a CUDA MPS daemon to "
+    "run concurrently.",
 )
 @click.option(
     "--noise-mode",
