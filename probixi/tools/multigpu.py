@@ -267,7 +267,8 @@ _WORKER_RESERVE = (
 MIN_FRAMES_PER_WORKER = 2000  # frames auto gives each worker at least
 WARM_FRAMES = 500  # frames before a block folded into its noise model
 WARM_RUNS = 20  # contiguous runs the warm-up frames of a long prefix are read in
-CELL_FRAMES = 1500  # frames of rank 0 the later ranks wait for its cell at most
+CELL_STEP = 32  # frames of each rank between two poolings of the lattices
+CELL_FRAMES = 1500  # frames of each rank after which the pooling ends
 
 
 def _warm_indices(start: int, lo: int) -> list[int]:
@@ -412,15 +413,11 @@ def run_block(
         )
     if cfg.calibration_file is not None and _warm_noise(p, lo, cfg):
         times["warmed"] = time.time()
-    # rank 0 re-centres the cell as one run would, and the later ranks take its cell
-    shared_cell = (
-        _cell_path(cfg.calibration_file)
+    pool = (
+        _CellPool(p, cfg.calibration_file, rank, world_size)
         if cfg.calibration_file is not None and world_size > 1
         else None
     )
-    if shared_cell is not None and rank > 0:
-        _adopt_cell(p, shared_cell)
-        times["cell"] = time.time()
 
     def timed(frames):
         for frame in frames:
@@ -453,38 +450,29 @@ def run_block(
         offload_kwargs["calibrate_model_var"] = False
     else:
         offloader = DataOffloader
-    n_cellcal = seen = len(p.cell_calibrations)
-    rounds = p.cell_calibrate_rounds if p.cell_calibrate else 0
-    publish = shared_cell is not None and rank == 0
+    n_cellcal = len(p.cell_calibrations)
+    try:
+        with offloader(part_path, **offload_kwargs) as off:
+            for result in stream:
+                times.setdefault("result", time.time())
+                off.write(result)
+                n += bool(result.crystals)
+                if pool is not None:
+                    pool.add(result, stream.stats.frames)
+                while n_cellcal < len(p.cell_calibrations):
+                    if not cfg.quiet:
+                        from ..cli import format_cell_calibration
 
-    def rounds_left() -> int:
-        return max(0, rounds - (len(p.cell_calibrations) - seen))
-
-    if publish and rounds <= 0:
-        _publish_cell(p, shared_cell, 0)
-        publish = False
-    with offloader(part_path, **offload_kwargs) as off:
-        for result in stream:
-            times.setdefault("result", time.time())
-            off.write(result)
-            n += bool(result.crystals)
-            while n_cellcal < len(p.cell_calibrations):
-                if not cfg.quiet:
-                    from ..cli import format_cell_calibration
-
-                    print(
-                        f"[rank {rank}/{world_size}] "
-                        + format_cell_calibration(p.cell_calibrations[n_cellcal]),
-                        flush=True,
-                    )
-                n_cellcal += 1
-            # ponytail: past CELL_FRAMES the later ranks get the rounds left without the
-            # lattices pooled so far; pass those too if weakly diffracting runs matter
-            if publish and (not rounds_left() or stream.stats.frames >= CELL_FRAMES):
-                _publish_cell(p, shared_cell, rounds_left())
-                publish = False
-    if publish:
-        _publish_cell(p, shared_cell, rounds_left())
+                        print(
+                            f"[rank {rank}/{world_size}] "
+                            + format_cell_calibration(p.cell_calibrations[n_cellcal]),
+                            flush=True,
+                        )
+                    n_cellcal += 1
+    finally:
+        if pool is not None:
+            pool.close()
+            times["pooled"] = pool.waited
 
     stats = {
         "rank": rank,
@@ -518,28 +506,123 @@ def _mps_running() -> bool:
     return Path(pipe, "control").exists()
 
 
-def _cell_path(calibration_file: str) -> Path:
-    return Path(f"{calibration_file}.cell.json")
+def _cell_path(calibration_file: str, rank: Optional[int] = None) -> Path:
+    # the cell rank 0 decides on, or the lattices one later rank reports
+    tail = "cell.json" if rank is None else f"cell.{rank}.json"
+    return Path(f"{calibration_file}.{tail}")
 
 
-def _publish_cell(p, path: Path, rounds_left: int) -> None:
-    c = p.indexer.target_cell
+def _drop_cell_files(calibration: Path) -> None:
+    for f in calibration.parent.glob(f"{calibration.name}.cell*"):
+        f.unlink(missing_ok=True)
+
+
+def _put(path: Path, state: dict) -> None:
     partial = path.with_name(path.name + ".partial")
-    partial.write_text(
-        json.dumps(
-            {"cell": [c.a, c.b, c.c, c.alpha, c.beta, c.gamma], "rounds": rounds_left}
-        )
-    )
+    partial.write_text(json.dumps(state))
     partial.replace(path)
 
 
-def _adopt_cell(p, path: Path) -> None:
-    _wait_for(path)
-    state = json.loads(path.read_text())
-    if p._cell_origin is None:
-        p._cell_origin = p.indexer.target_cell
-    p.indexer.set_target_cell(CellParams(*state["cell"]))
-    p.cell_calibrate_rounds = state["rounds"]
+def _take(path: Path, ready) -> dict:
+    deadline = time.time() + CALIBRATION_WAIT
+    while time.time() < deadline:
+        try:
+            state = json.loads(path.read_text())
+        except FileNotFoundError:
+            state = None
+        if state is not None and ready(state):
+            return state
+        time.sleep(0.01)
+    raise TimeoutError(f"no answer at {path}")
+
+
+class _CellPool:
+    # one re-centring fed by every rank; the ranks meet every CELL_STEP frames, so
+    # which frames see which cell depends on frame counts alone, never on timing
+
+    def __init__(self, p, calibration_file: str, rank: int, world_size: int):
+        self.p, self.file, self.rank, self.world = p, calibration_file, rank, world_size
+        self.left = p.cell_calibrate_rounds if p.cell_calibrate else 0
+        p.cell_calibrate_rounds = 0
+        self.k = self.applied = 0
+        self.cells: list[list[float]] = []
+        self.pending: list[CellParams] = []
+        self.finished: set[int] = set()
+        self.waited = 0.0
+
+    def add(self, result, frames: int) -> None:
+        if not self.left:
+            return
+        alpha = self.p.cell_calibrate_alpha
+        self.cells.extend(
+            [c.cell.a, c.cell.b, c.cell.c, c.cell.alpha, c.cell.beta, c.cell.gamma]
+            for c in result.crystals
+            if c.enrich_p is not None and c.enrich_p <= alpha
+        )
+        if frames % CELL_STEP == 0:
+            began = time.time()
+            self.k += 1
+            if self.rank:
+                self._report()
+            else:
+                self._decide(frames >= CELL_FRAMES)
+            self.waited += time.time() - began
+
+    def close(self) -> None:
+        # a rank that ends early leaves the pool without holding the others up
+        if not self.left:
+            return
+        self.left = 0
+        if self.rank:
+            _put(_cell_path(self.file, self.rank), {"cells": self.cells, "done": True})
+        else:
+            self._publish()
+
+    def _report(self) -> None:
+        cells, self.cells = self.cells, []
+        _put(_cell_path(self.file, self.rank), {"k": self.k, "cells": cells})
+        said = _take(
+            _cell_path(self.file), lambda d: not d["rounds"] or d["k"] >= self.k
+        )
+        if said["applied"] > self.applied:
+            if self.p._cell_origin is None:
+                self.p._cell_origin = self.p.indexer.target_cell
+            self.p.indexer.set_target_cell(CellParams(*said["cell"]))
+        self.applied, self.left = said["applied"], said["rounds"]
+
+    def _decide(self, last: bool) -> None:
+        pooled, self.cells = self.cells, []
+        for r in range(1, self.world):
+            if r in self.finished:
+                continue
+            heard = _take(
+                _cell_path(self.file, r),
+                lambda d: d.get("done") or d["k"] == self.k,
+            )
+            pooled += heard["cells"]
+            if heard.get("done"):
+                self.finished.add(r)
+        self.pending += [CellParams(*c) for c in pooled]
+        if len(self.pending) >= self.p.cell_calibrate_after:
+            self.p._recalibrate_cell(self.pending)
+            self.applied += self.p.cell_calibrations[-1].applied
+            self.pending = []
+            self.left -= 1
+        if last:
+            self.left = 0
+        self._publish()
+
+    def _publish(self) -> None:
+        c = self.p.indexer.target_cell
+        _put(
+            _cell_path(self.file),
+            {
+                "k": self.k,
+                "cell": [c.a, c.b, c.c, c.alpha, c.beta, c.gamma],
+                "applied": self.applied,
+                "rounds": self.left,
+            },
+        )
 
 
 def _startup(times: dict, frames: int) -> dict:
@@ -550,18 +633,15 @@ def _startup(times: dict, frames: int) -> dict:
         ("waiting for calibration", "context", "go"),
         ("calibration load", "start", "loaded"),
         ("noise warm-up", "loaded", "warmed"),
-        ("waiting for the cell", "warmed" if "warmed" in times else "loaded", "cell"),
-        (
-            "first frame",
-            next(k for k in ("cell", "warmed", "loaded") if k in times),
-            "frame",
-        ),
+        ("first frame", "warmed" if "warmed" in times else "loaded", "frame"),
         ("first result", "frame", "result"),
     )
     out = {k: times[b] - times[a] for k, a, b in steps if a in times and b in times}
     end = time.time()
     if "result" in times:
         out[f"remaining {frames} frames"] = end - times["result"]
+    if times.get("pooled"):
+        out["of which pooling the cell"] = times["pooled"]
     return out
 
 
@@ -751,7 +831,7 @@ def run_data_parallel(
 
     calibration = Path(f"{output}.calibration.pt")
     calibration.unlink(missing_ok=True)
-    _cell_path(str(calibration)).unlink(missing_ok=True)
+    _drop_cell_files(calibration)
     cuda = dev_list[0].type == "cuda"
     shared = world > 1 or auto
     # workers start now, so their imports and CUDA set-up overlap the calibration
@@ -854,7 +934,7 @@ def run_data_parallel(
         for part in part_paths:
             _remove_part(part)
         calibration.unlink(missing_ok=True)
-        _cell_path(str(calibration)).unlink(missing_ok=True)
+        _drop_cell_files(calibration)
     return Path(output)
 
 
@@ -930,7 +1010,7 @@ def run_block_from_env(cfg: BlockConfig, output: PathLike) -> dict:
     return run_block(rank, world, device, cfg, _part_path(output, rank), times)
 
 
-CALIBRATION_WAIT = 3600  # seconds a rank waits for rank 0's calibration or cell
+CALIBRATION_WAIT = 3600  # seconds a rank waits for another rank's file
 
 
 def _run_id() -> Optional[str]:

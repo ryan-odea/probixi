@@ -386,9 +386,10 @@ def test_shards_share_the_calibration_of_rank_0_and_warm_on_it(tmp_path, monkeyp
     assert _frames(tmp_path / "o.duckdb.rank1") == _frames(whole)[4:]
 
 
-def test_later_ranks_take_the_cell_rank_0_publishes(tmp_path):
+def test_every_rank_feeds_one_re_centring_and_takes_its_cell(tmp_path, monkeypatch):
     import copy
-    import json
+    from threading import Thread
+    from types import SimpleNamespace as Row
 
     from probixi.io import CellParams
     from probixi.tools import multigpu
@@ -405,26 +406,41 @@ def test_later_ranks_take_the_cell_rank_0_publishes(tmp_path):
         quiet=True,
         db=True,
     )
+    monkeypatch.setattr(multigpu, "CELL_STEP", 2)
     first = multigpu._calibrated(torch.device("cpu"), cfg)
+    first.cell_calibrate_after, first.cell_calibrate_rounds = 6, 1
     later = copy.deepcopy(first)
     old = first.indexer.target_cell
-    moved = CellParams(old.a * 1.01, old.b, old.c, old.alpha, old.beta, old.gamma)
-    first.indexer.set_target_cell(moved)
-    path = tmp_path / "c.cell.json"
-    multigpu._publish_cell(first, path, 0)
-    multigpu._adopt_cell(later, path)
+    moved = CellParams(old.a * 1.004, old.b, old.c, old.alpha, old.beta, old.gamma)
+    hit = Row(crystals=[Row(cell=moved, enrich_p=0.0), Row(cell=moved, enrich_p=1.0)])
+    file = str(tmp_path / "c.pt")
+    pools = [multigpu._CellPool(p, file, r, 2) for r, p in enumerate((first, later))]
+
+    def feed(pool):
+        for frame in range(1, 9):
+            pool.add(hit, frame)
+        pool.close()
+
+    threads = [Thread(target=feed, args=(pool,)) for pool in pools]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    # two ranks give two accepted lattices per frame, so six are pooled at frame 4
+    assert [c.n_lattices for c in first.cell_calibrations[-1:]] == [8]
+    assert abs(first.indexer.target_cell.a / old.a - 1.004) < 1e-6
     assert later.indexer.target_cell == first.indexer.target_cell
     assert torch.equal(later.indexer.B_target, first.indexer.B_target)
-    assert later.cell_calibrate_rounds == 0 and later._cell_origin == old
+    assert [pool.left for pool in pools] == [0, 0] and later._cell_origin == old
+    assert first.cell_calibrate_rounds == 0 and pools[1].k == 2
 
-    # a block that ends before its re-centrings hands on the rounds left
+    # a block that ends before its first meeting holds no other rank up
+    monkeypatch.setattr(multigpu, "CELL_STEP", 32)
     shared = tmp_path / "calibration.pt"
     torch.save(multigpu._calibrated(torch.device("cpu"), cfg), shared)
     cfg.calibration_file = str(shared)
-    run_block(0, 2, "cpu", cfg, tmp_path / "o.rank0")
-    state = json.loads(multigpu._cell_path(str(shared)).read_text())
-    assert state["rounds"] == 2
     assert run_block(1, 2, "cpu", cfg, tmp_path / "o.rank1")["frames"] == 4
+    assert run_block(0, 2, "cpu", cfg, tmp_path / "o.rank0")["frames"] == 4
 
 
 def _frames(path):
