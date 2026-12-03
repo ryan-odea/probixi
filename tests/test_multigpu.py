@@ -386,6 +386,47 @@ def test_shards_share_the_calibration_of_rank_0_and_warm_on_it(tmp_path, monkeyp
     assert _frames(tmp_path / "o.duckdb.rank1") == _frames(whole)[4:]
 
 
+def test_later_ranks_take_the_cell_rank_0_publishes(tmp_path):
+    import copy
+    import json
+
+    from probixi.io import CellParams
+    from probixi.tools import multigpu
+
+    lst_path, geom_path = _synthetic_noise_run(tmp_path)
+    cfg = BlockConfig(
+        list_file=str(lst_path),
+        geometry_file=str(geom_path),
+        cell_file=str(CELL_FIXTURE),
+        start=0,
+        stop=8,
+        seed_frames=4,
+        threads=2,
+        quiet=True,
+        db=True,
+    )
+    first = multigpu._calibrated(torch.device("cpu"), cfg)
+    later = copy.deepcopy(first)
+    old = first.indexer.target_cell
+    moved = CellParams(old.a * 1.01, old.b, old.c, old.alpha, old.beta, old.gamma)
+    first.indexer.set_target_cell(moved)
+    path = tmp_path / "c.cell.json"
+    multigpu._publish_cell(first, path, 0)
+    multigpu._adopt_cell(later, path)
+    assert later.indexer.target_cell == first.indexer.target_cell
+    assert torch.equal(later.indexer.B_target, first.indexer.B_target)
+    assert later.cell_calibrate_rounds == 0 and later._cell_origin == old
+
+    # a block that ends before its re-centrings hands on the rounds left
+    shared = tmp_path / "calibration.pt"
+    torch.save(multigpu._calibrated(torch.device("cpu"), cfg), shared)
+    cfg.calibration_file = str(shared)
+    run_block(0, 2, "cpu", cfg, tmp_path / "o.rank0")
+    state = json.loads(multigpu._cell_path(str(shared)).read_text())
+    assert state["rounds"] == 2
+    assert run_block(1, 2, "cpu", cfg, tmp_path / "o.rank1")["frames"] == 4
+
+
 def _frames(path):
     import duckdb
 

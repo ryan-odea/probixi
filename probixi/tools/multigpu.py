@@ -12,7 +12,13 @@ import torch
 from torch.multiprocessing.spawn import spawn
 
 from ..indexer import IntegrateConfig, RefineConfig, SeedConfig
-from ..io import DataLoader, DataOffloader, DuckDBOffloader, is_duckdb_path
+from ..io import (
+    CellParams,
+    DataLoader,
+    DataOffloader,
+    DuckDBOffloader,
+    is_duckdb_path,
+)
 from ..probixi import Probixi, auto_device
 
 PathLike = Union[str, Path]
@@ -260,6 +266,7 @@ _WORKER_RESERVE = (
 MIN_FRAMES_PER_WORKER = 2000  # frames auto gives each worker at least
 WARM_FRAMES = 500  # frames before a block folded into its noise model
 WARM_RUNS = 20  # contiguous runs the warm-up frames of a long prefix are read in
+CELL_FRAMES = 1500  # frames of rank 0 the later ranks wait for its cell at most
 
 
 def _warm_indices(start: int, lo: int) -> list[int]:
@@ -404,6 +411,15 @@ def run_block(
         )
     if cfg.calibration_file is not None and _warm_noise(p, lo, cfg):
         times["warmed"] = time.time()
+    # rank 0 re-centres the cell as one run would, and the later ranks take its cell
+    shared_cell = (
+        _cell_path(cfg.calibration_file)
+        if cfg.calibration_file is not None and world_size > 1
+        else None
+    )
+    if shared_cell is not None and rank > 0:
+        _adopt_cell(p, shared_cell)
+        times["cell"] = time.time()
 
     def timed(frames):
         for frame in frames:
@@ -436,7 +452,16 @@ def run_block(
         offload_kwargs["calibrate_model_var"] = False
     else:
         offloader = DataOffloader
-    n_cellcal = len(p.cell_calibrations)
+    n_cellcal = seen = len(p.cell_calibrations)
+    rounds = p.cell_calibrate_rounds if p.cell_calibrate else 0
+    publish = shared_cell is not None and rank == 0
+
+    def rounds_left() -> int:
+        return max(0, rounds - (len(p.cell_calibrations) - seen))
+
+    if publish and rounds <= 0:
+        _publish_cell(p, shared_cell, 0)
+        publish = False
     with offloader(part_path, **offload_kwargs) as off:
         for result in stream:
             times.setdefault("result", time.time())
@@ -452,6 +477,13 @@ def run_block(
                         flush=True,
                     )
                 n_cellcal += 1
+            # ponytail: past CELL_FRAMES the later ranks get the rounds left without the
+            # lattices pooled so far; pass those too if weakly diffracting runs matter
+            if publish and (not rounds_left() or stream.stats.frames >= CELL_FRAMES):
+                _publish_cell(p, shared_cell, rounds_left())
+                publish = False
+    if publish:
+        _publish_cell(p, shared_cell, rounds_left())
 
     stats = {
         "rank": rank,
@@ -479,6 +511,30 @@ def run_block(
     return stats
 
 
+def _cell_path(calibration_file: str) -> Path:
+    return Path(f"{calibration_file}.cell.json")
+
+
+def _publish_cell(p, path: Path, rounds_left: int) -> None:
+    c = p.indexer.target_cell
+    partial = path.with_name(path.name + ".partial")
+    partial.write_text(
+        json.dumps(
+            {"cell": [c.a, c.b, c.c, c.alpha, c.beta, c.gamma], "rounds": rounds_left}
+        )
+    )
+    partial.replace(path)
+
+
+def _adopt_cell(p, path: Path) -> None:
+    _wait_for(path)
+    state = json.loads(path.read_text())
+    if p._cell_origin is None:
+        p._cell_origin = p.indexer.target_cell
+    p.indexer.set_target_cell(CellParams(*state["cell"]))
+    p.cell_calibrate_rounds = state["rounds"]
+
+
 def _startup(times: dict, frames: int) -> dict:
     # seconds spent in each step from the spawn to the first result, then the rest
     steps = (
@@ -487,7 +543,12 @@ def _startup(times: dict, frames: int) -> dict:
         ("waiting for calibration", "context", "go"),
         ("calibration load", "start", "loaded"),
         ("noise warm-up", "loaded", "warmed"),
-        ("first frame", "warmed" if "warmed" in times else "loaded", "frame"),
+        ("waiting for the cell", "warmed" if "warmed" in times else "loaded", "cell"),
+        (
+            "first frame",
+            next(k for k in ("cell", "warmed", "loaded") if k in times),
+            "frame",
+        ),
         ("first result", "frame", "result"),
     )
     out = {k: times[b] - times[a] for k, a, b in steps if a in times and b in times}
@@ -681,6 +742,7 @@ def run_data_parallel(
 
     calibration = Path(f"{output}.calibration.pt")
     calibration.unlink(missing_ok=True)
+    _cell_path(str(calibration)).unlink(missing_ok=True)
     cuda = dev_list[0].type == "cuda"
     shared = world > 1 or auto
     # workers start now, so their imports and CUDA set-up overlap the calibration
@@ -775,6 +837,7 @@ def run_data_parallel(
         for part in part_paths:
             _remove_part(part)
         calibration.unlink(missing_ok=True)
+        _cell_path(str(calibration)).unlink(missing_ok=True)
     return Path(output)
 
 
@@ -815,8 +878,9 @@ def run_block_from_env(cfg: BlockConfig, output: PathLike) -> dict:
     Rank 0 calibrates once and saves the result beside the output as
     ``<output>.calibration.<run>.pt``, named by the Slurm job and step or the
     torchrun run ID. The other ranks wait for it, load it and warm their noise
-    model on the frames before their block. Without a run ID every rank
-    calibrates on its own. No rank merges the parts. Once every part exists on a
+    model on the frames before their block. They then wait for the cell rank 0
+    re-centres during its first frames, saved as ``<calibration>.cell.json``.
+    Without a run ID every rank calibrates on its own. No rank merges the parts. Once every part exists on a
     shared filesystem, merge them with :func:`merge_streams`, or with
     ``probixi.tools.multigpu.merge_dbs`` when ``cfg.db`` is set.
     """
@@ -849,7 +913,7 @@ def run_block_from_env(cfg: BlockConfig, output: PathLike) -> dict:
     return run_block(rank, world, device, cfg, _part_path(output, rank), times)
 
 
-CALIBRATION_WAIT = 3600  # seconds a shard waits for rank 0 to save the calibration
+CALIBRATION_WAIT = 3600  # seconds a rank waits for rank 0's calibration or cell
 
 
 def _run_id() -> Optional[str]:
@@ -865,5 +929,5 @@ def _wait_for(path: Path) -> None:
     deadline = time.time() + CALIBRATION_WAIT
     while not path.exists():
         if time.time() > deadline:
-            raise TimeoutError(f"rank 0 saved no calibration at {path}")
+            raise TimeoutError(f"rank 0 saved nothing at {path}")
         time.sleep(1.0)
