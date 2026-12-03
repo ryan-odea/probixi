@@ -19,6 +19,7 @@ from ..io import (
     DuckDBOffloader,
     is_duckdb_path,
 )
+from ..io.db import check_unique_frames
 from ..probixi import Probixi, auto_device
 
 PathLike = Union[str, Path]
@@ -707,6 +708,8 @@ def run_data_parallel(
     loader = DataLoader(list_file, geometry_file=geometry_file, cell_file=cell_file)
     if loader.metadata.cell is None:
         raise RuntimeError("multi-GPU indexing requires a cell_file")
+    if is_duckdb_path(output):
+        check_unique_frames(loader.metadata.files)
     n_frames = loader.metadata.n_frames
     lo = int(start) if start is not None else 0
     hi = int(stop) if stop is not None else n_frames

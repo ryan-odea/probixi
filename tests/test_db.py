@@ -972,3 +972,21 @@ def test_db_positions_follow_the_crystfel_pixel_convention(
         assert refl == [(40.5, 55.5), (70.5, 30.5)]
     finally:
         conn.close()
+
+
+def test_a_list_that_names_a_frame_twice_is_refused(tmp_path, geometry_dict, cell):
+    from types import SimpleNamespace as File
+
+    from probixi.io.db import check_unique_frames
+
+    once = {
+        "a.h5": File(filename="a.h5", event_start=0, n_frames=10),
+        "b.h5 3": File(filename="b.h5", event_start=3, n_frames=2),
+        "b.h5 5": File(filename="b.h5", event_start=5, n_frames=1),
+    }
+    check_unique_frames(once)
+    twice = {**once, "a.h5#3": File(filename="a.h5", event_start=0, n_frames=10)}
+    with pytest.raises(ValueError, match="a.h5 event 0 is listed more than once"):
+        DuckDBOffloader(
+            tmp_path / "x.duckdb", geometry=geometry_dict, cell=cell, files=twice
+        )

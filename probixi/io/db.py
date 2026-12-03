@@ -297,6 +297,26 @@ def frame_id(filename: str, event: int) -> str:
     return digest.hexdigest()[:16]
 
 
+def check_unique_frames(files: Optional[dict]) -> None:
+    # frames are keyed by file and event, so a list may name each event once
+    spans = sorted(
+        (
+            str(getattr(info, "filename", key)),
+            int(getattr(info, "event_start", 0)),
+            int(getattr(info, "n_frames", 0)),
+        )
+        for key, info in (files or {}).items()
+    )
+    end: dict[str, int] = {}
+    for name, first, n in spans:
+        if first < end.get(name, 0):
+            raise ValueError(
+                f"{name} event {first} is listed more than once; a database holds "
+                "each frame once, so remove the repeat or write a .stream"
+            )
+        end[name] = first + n
+
+
 class DuckDBOffloader(_StreamWriter):
     """Write index results to a DuckDB database.
 
@@ -378,6 +398,7 @@ class DuckDBOffloader(_StreamWriter):
             files=files,
             panel=panel,
         )
+        check_unique_frames(files)
         self.cell = cell
         self.integration = integration
         self.calibration = calibration
