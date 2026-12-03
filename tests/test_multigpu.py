@@ -312,6 +312,42 @@ def test_a_rank_loaded_from_the_shared_calibration_matches_one_that_calibrates(
     assert _frames(later) == _frames(whole)[4:]
 
 
+def test_a_long_prefix_warms_on_runs_spread_over_it_weighted_as_the_whole(
+    tmp_path, monkeypatch
+):
+    import copy
+
+    from probixi.tools import multigpu
+
+    lst_path, geom_path = _synthetic_noise_run(tmp_path)
+    cfg = BlockConfig(
+        list_file=str(lst_path),
+        geometry_file=str(geom_path),
+        cell_file=str(CELL_FIXTURE),
+        start=0,
+        stop=8,
+        seed_frames=4,
+        threads=2,
+        quiet=True,
+    )
+    p = multigpu._calibrated(torch.device("cpu"), cfg)
+    monkeypatch.setattr(multigpu, "WARM_FRAMES", 2)
+    monkeypatch.setattr(multigpu, "WARM_RUNS", 2)
+    assert multigpu._warm_indices(0, 4) == [1, 3]
+    assert multigpu._warm_indices(2, 4) == [2, 3]
+
+    warmed, sampled, whole = (copy.deepcopy(p) for _ in range(3))
+    assert multigpu._warm_noise(warmed, 4, cfg) == 2
+    for f in sampled.frames(indices=[1, 3]):
+        sampled._update_noise(f)
+    for f in whole.frames(start=0, stop=4):
+        whole._update_noise(f)
+    w, s, a = warmed.noise, sampled.noise, whole.noise
+    assert w._n_host == a._n_host and int(w.pixel.n_) == int(a.pixel.n_)
+    torch.testing.assert_close(w.pixel.mean(), s.pixel.mean())
+    torch.testing.assert_close(w.pixel.var(), s.pixel.var())
+
+
 def _frames(path):
     import duckdb
 

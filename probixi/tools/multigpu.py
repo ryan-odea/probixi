@@ -259,18 +259,50 @@ _WORKER_RESERVE = (
 )  # bytes per worker for its CUDA context and library workspaces
 MIN_FRAMES_PER_WORKER = 2000  # frames auto gives each worker at least
 WARM_FRAMES = 500  # frames before a block folded into its noise model
+WARM_RUNS = 20  # contiguous runs the warm-up frames of a long prefix are read in
+
+
+def _warm_indices(start: int, lo: int) -> list[int]:
+    # the whole prefix, else runs spread over it that end at each twentieth
+    span = lo - start
+    if span <= WARM_FRAMES:
+        return list(range(start, lo))
+    run = WARM_FRAMES // WARM_RUNS
+    return [
+        start + (j + 1) * span // WARM_RUNS - run + i
+        for j in range(WARM_RUNS)
+        for i in range(run)
+    ]
 
 
 def _warm_noise(p, lo: int, cfg) -> int:
-    # a block starts from the noise model a single run would have: the frames before it
-    first = max(cfg.start, lo - WARM_FRAMES)
-    if lo <= first or cfg.noise_mode != "online" or cfg.recalibrate_every is not None:
+    # a block starts from the noise model a single run would have: every frame before it
+    if (
+        lo <= cfg.start
+        or cfg.noise_mode != "online"
+        or cfg.recalibrate_every is not None
+    ):
         return 0
+    idx = _warm_indices(cfg.start, lo)
+    nm = p.noise
+    stats = (nm.pixel, nm.rotational, nm.panel)
+    before = [int(s.n_) for s in stats]
+    host = nm._n_host
     floor = p.blank_frame_floor
-    for frame in p.frames(start=first, stop=lo):
+    for frame in p.frames(indices=idx):
         if floor is None or p._frame_level(frame) >= floor:
             p._update_noise(frame)
-    return lo - first
+    w = (lo - cfg.start) / len(idx)
+    if w > 1:
+        # the sample stands for the whole prefix: its count scales, its variance stays
+        for s, n0 in zip(stats, before):
+            n1 = int(s.n_)
+            n = n0 + round((n1 - n0) * w)
+            if s.decay == 1.0 and n1 > 1:
+                s.M2_.mul_((n - 1) / (n1 - 1))
+            s.n_.fill_(n)
+        nm._n_host = host + round((nm._n_host - host) * w)
+    return len(idx)
 
 
 def _workers_that_fit(
