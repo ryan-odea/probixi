@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import weakref
 from typing import Iterable, Literal, Optional
 
 import torch
@@ -302,8 +303,34 @@ class NoiseModel(nn.Module):
             and p.M2_.is_contiguous()
         )
 
+    #: True for a model whose prediction depends on the frame being scored
+    per_frame = False
+
+    def observe(self, frame: Tensor) -> None:
+        """Adapt the prediction to ``frame`` before it is scored.
+
+        :meth:`clean` calls it on every frame. The running model's prediction does
+        not depend on the frame; a per-frame model overrides this.
+        """
+
+    def remember_cleaned(self, frames: Iterable[Tensor], ok: Iterable[Tensor]) -> None:
+        """Frames cleaned at load and their per-frame masks: :meth:`clean` returns
+        each one's mask instead of testing the flags again, since its missing
+        pixels already hold the fill. Kept until the next call."""
+        self._cleaned = [(weakref.ref(f), k) for f, k in zip(frames, ok)]
+
+    def _cleaned_ok(self, frame: Tensor) -> Optional[Tensor]:
+        for ref, ok in getattr(self, "_cleaned", ()):
+            if ref() is frame:
+                return ok
+        return None
+
     @torch.no_grad()
     def clean(self, frame: Tensor) -> tuple[Tensor, Optional[Tensor]]:
+        self.observe(frame)
+        cached = self._cleaned_ok(frame)
+        if cached is not None:
+            return frame, cached
         if not self.value_regions:
             return frame, None
         frame = frame.to(self.pixel.mean_)

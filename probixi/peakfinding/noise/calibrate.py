@@ -150,6 +150,10 @@ def calibrate_noise(
     frames = seed_frames if isinstance(seed_frames, Sized) else list(seed_frames)
     if len(frames) == 0:
         raise ValueError("seed_frames is empty")
+    if noise_model.per_frame:
+        return _calibrate_per_frame(
+            noise_model, frames, subsample, em_iters, robust_z, rng_seed
+        )
     if warm:
         for f in frames:
             noise_model.update(f)
@@ -214,6 +218,44 @@ def calibrate_noise(
         kappa=kappa,
         prior_peak=prior_peak,
         background_var=v_best,
+        n_pixels=int(idx.numel()),
+    )
+
+
+@torch.no_grad()
+def _calibrate_per_frame(
+    noise_model, frames, subsample: int, em_iters: int, robust_z: float, rng_seed: int
+) -> CalibrationResult:
+    # A per-frame model has nothing to blend: its pixel view holds each frame's
+    # own mean and variance once observed. Fit the variance scale on the background
+    # z of the seed frames and the peak mixture on the scaled z, as calibrate_noise.
+    mask = noise_model.valid_mask
+    valid_idx = torch.nonzero(mask.flatten(), as_tuple=False).squeeze(1)
+    if valid_idx.numel() == 0:
+        raise ValueError("no valid pixels to calibrate on")
+    gen = torch.Generator()
+    gen.manual_seed(rng_seed)
+    take = min(subsample, valid_idx.numel())
+    perm = torch.randperm(valid_idx.numel(), generator=gen)[:take]
+    idx = valid_idx[perm.to(valid_idx.device)]
+    zs = []
+    for f in frames:
+        noise_model.observe(f)
+        mu = noise_model.pixel.mean().flatten()[idx]
+        sd = noise_model.pixel.var().clamp_min(1e-12).sqrt().flatten()[idx]
+        zs.append((f.to(mu).flatten()[idx] - mu) / sd)
+    z = torch.stack(zs)
+    # the model's variance should give background z unit variance: var_scale is the check
+    zb = z[z.abs() < robust_z]
+    v = float(zb.var(unbiased=False)) if zb.numel() >= 100 else 1.0
+    var_scale = math.sqrt(max(v, 1e-6))
+    kappa, prior_peak = _em_two_gaussian((z / var_scale).flatten(), em_iters)
+    return CalibrationResult(
+        weights={"pixel": 1.0},
+        var_scale=var_scale,
+        kappa=kappa,
+        prior_peak=prior_peak,
+        background_var=v,
         n_pixels=int(idx.numel()),
     )
 
@@ -576,25 +618,36 @@ def calibrate_threshold(
     try:
         for f in frames:
             f = f.to(dtype=dtype, device=device)
-            lm, lv = local_mean_var(
-                f - mu,
-                mask,
-                local_inner_radius,
-                local_outer_radius,
-                clip_hi=LOCAL_BG_CLIP_K * var.sqrt(),
-            )
-            mean_eff = mu + lm
-            if flux_variance:
-                var_eff = flux_variance_floor(
-                    noise_model, mean_eff, lv, var, floor_coef=flux_var_floor
-                )
+            if noise_model.per_frame:
+                # as the finder: the frame's own background and variance, no local correction
+                noise_model.observe(f)
+                pred = noise_model.predict(combination="calibrated")
+                mu, var = pred["mean"], pred["var"].clamp_min(1e-12)
+                z = torch.where(mask, (f - mu) / var.sqrt(), torch.zeros_like(f))
             else:
-                var_eff = torch.maximum(var, lv)
-            z = torch.where(mask, (f - mean_eff) / var_eff.sqrt(), torch.zeros_like(f))
+                lm, lv = local_mean_var(
+                    f - mu,
+                    mask,
+                    local_inner_radius,
+                    local_outer_radius,
+                    clip_hi=LOCAL_BG_CLIP_K * var.sqrt(),
+                )
+                mean_eff = mu + lm
+                if flux_variance:
+                    var_eff = flux_variance_floor(
+                        noise_model, mean_eff, lv, var, floor_coef=flux_var_floor
+                    )
+                else:
+                    var_eff = torch.maximum(var, lv)
+                z = torch.where(
+                    mask, (f - mean_eff) / var_eff.sqrt(), torch.zeros_like(f)
+                )
             T: Optional[Tensor] = None
             T_min: Optional[Tensor] = None
             for k in kernels:
                 t = matched_filter_z(z, k, mask)
+                if noise_model.per_frame:
+                    t = t / noise_model.mf_scale(k)
                 T = t if T is None else torch.maximum(T, t)
                 T_min = t if T_min is None else torch.minimum(T_min, t)
             assert T is not None and T_min is not None
