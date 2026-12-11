@@ -28,7 +28,7 @@ _CHUNK_MARKER = "----- Begin chunk -----"
 _SERIAL_PREFIX = "Image serial number:"
 _STREAM_VERSION_PREFIX = "CrystFEL stream format"
 _INT_RADIUS = "--int-radius="
-_DB_DATA_TABLES = ("frames", "crystals", "reflections", "peaks", "calibration")
+_DB_DATA_TABLES = ("frames", "crystals", "reflections", "peaks", "null_boxes", "calibration")
 _DB_META_TABLES = ("geometry", "panels", "cell", "integration")
 
 __all__ = [
