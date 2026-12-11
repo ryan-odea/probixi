@@ -305,6 +305,8 @@ class NoiseModel(nn.Module):
 
     #: True for a model whose prediction depends on the frame being scored
     per_frame = False
+    #: per-pixel fill for missing/flagged values at load (set by batch.fit_batch)
+    frame_fill: Optional[Tensor] = None
 
     def observe(self, frame: Tensor) -> None:
         """Adapt the prediction to ``frame`` before it is scored.
