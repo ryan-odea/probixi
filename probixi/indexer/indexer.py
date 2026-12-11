@@ -193,6 +193,9 @@ class IndexResult:
     predicted_bg_model_var: Optional[Tensor] = None
     predicted_n_masked: Optional[Tensor] = None
     predicted_n_overlap: Optional[Tensor] = None
+    predicted_model_var: Optional[Tensor] = None
+    predicted_model_var_photon: Optional[Tensor] = None
+    null_boxes: Optional[dict] = None
     peak_n_masked: Optional[Tensor] = None
     diffraction_limit: Optional[float] = None
     falloff_limit: Optional[float] = None
@@ -401,6 +404,10 @@ class IntegrateConfig:
         ``(disk, annulus_in, annulus_out)`` in pixels, in place of the radii
         measured at calibration. Use it to give every part of a split run the
         same disk.
+    null_boxes : int
+        Spot-free positions per integrated frame integrated as the reflections
+        are, with the radii of the nearest prediction: the sample on which the
+        error model checks ``err_a`` and ``err_b`` (``io.errmodel``). 0 disables.
     """
 
     enabled: bool = True
@@ -420,6 +427,7 @@ class IntegrateConfig:
     aperture_tolerance: float = 0.02
     shell_disk: bool = True
     radii: Optional[tuple[float, float, float]] = None
+    null_boxes: int = 32
 
 
 @dataclass
@@ -452,6 +460,14 @@ class IndexStream(Generic[_ResultT]):
     yields one :class:`FrameIndexResult` per frame instead. Every composed
     stream shares one :class:`IndexStats`, updated as frames are drawn.
     """
+
+    # integration's noise terms (see __init__), here too for indexers pickled before them
+    _var_scale2: float = 1.0
+    _pixel_rho: tuple = ()
+    _read_map: Optional[Tensor] = None
+    _local_coef: Optional[Tensor] = None
+    _local_mask: Optional[Tensor] = None
+    _local_radii: tuple = (4, 9)
 
     def __init__(self, source: Iterable[_ResultT], stats: Optional[IndexStats] = None):
         self._source: Iterator[_ResultT] = iter(source)
@@ -635,6 +651,14 @@ class Indexer:
         Device for all tensors.
     """
 
+    # integration's noise terms (see __init__), here too for indexers pickled before them
+    _var_scale2: float = 1.0
+    _pixel_rho: tuple = ()
+    _read_map: Optional[Tensor] = None
+    _local_coef: Optional[Tensor] = None
+    _local_mask: Optional[Tensor] = None
+    _local_radii: tuple = (4, 9)
+
     def __init__(
         self,
         geometry: dict,
@@ -661,6 +685,12 @@ class Indexer:
         self._geometry_gain = geometry.get("adu_per_photon")
         self._measured_gain: Optional[float] = None
         self._bg_annulus_pixels: Optional[float] = None
+        self._var_scale2: float = 1.0
+        self._pixel_rho: tuple = ()
+        self._read_map: Optional[Tensor] = None
+        self._local_coef: Optional[Tensor] = None
+        self._local_mask: Optional[Tensor] = None
+        self._local_radii: tuple = (4, 9)
         self._measured_radii: Optional[tuple[float, float, float]] = None
         self._resolved_aperture: Optional[str] = None
         self._q_max: Optional[float] = None
@@ -1225,6 +1255,10 @@ class Indexer:
                         for r in crystals
                         if r.enrich_p is not None and r.enrich_p <= enrich_alpha
                     ]
+                if self.integrate.null_boxes > 0 and crystals and b["mean"] is not None:
+                    self._null_boxes_frame(
+                        crystals, b["pos"], b["excess"], b["var"], b["mask"], b["mean"], b["idx"]
+                    )
                 self._flag_overlaps(crystals)
                 stats.indexed += bool(crystals)
                 stats.crystals += len(crystals)
@@ -1384,6 +1418,133 @@ class Indexer:
             return float(self._geometry_gain)
         return 1.0
 
+    def _signal_gain(self) -> float:
+        """Variance per unit of signal of a sum over a whole spot (ADU per photon).
+
+        A gain measured on single pixels falls short of it by the charge a photon
+        leaves in the neighbours: scaled by ``1 + 2 sum rho``. A gain given
+        (``IntegrateConfig.adu_per_photon``, the geometry's) is per photon already.
+        """
+        if (
+            self.integrate.adu_per_photon is None
+            and self._measured_gain is not None
+            and self._measured_gain > 0
+        ):
+            return float(self._measured_gain) * (
+                1.0 + 2.0 * sum(r for _, r in self._pixel_rho)
+            )
+        return self._adu_per_photon()
+
+    def _integration_maps(self, device) -> dict:
+        def on(t):
+            return None if t is None else t.to(device)
+
+        return dict(
+            read=on(self._read_map),
+            local_coef=on(self._local_coef),
+            local_mask=on(self._local_mask),
+        )
+
+    #: candidates drawn per spot-free box kept, and the seed of the draw
+    NULL_CANDIDATES, NULL_SEED = 4, 1729
+
+    def _null_boxes_frame(
+        self,
+        crystals: list[IndexResult],
+        found_peaks: Tensor,
+        excess: Tensor,
+        var: Tensor,
+        valid_mask: Optional[Tensor],
+        mean: Tensor,
+        frame_index: Optional[int],
+    ) -> None:
+        """Integrate ``integrate.null_boxes`` spot-free positions on one frame."""
+        active = [
+            r
+            for r in crystals
+            if r._integration_positions is not None
+            and len(r._integration_positions) > 0
+        ]
+        if not active:
+            return
+        positions = torch.cat([r._integration_positions for r in active])
+        base = self._radii()
+        r_disks = torch.cat(
+            [
+                (
+                    r._integration_radius
+                    if r._integration_radius is not None
+                    else positions.new_full((len(r._integration_positions),), base[0])
+                )
+                for r in active
+            ]
+        )
+        H, W = excess.shape
+        dev, dt = excess.device, positions.dtype
+        r_d, r_in, r_out = annulus_for_disk(r_disks, base)
+        extent = math.ceil(float(r_out.max()))
+        R = extent + math.ceil(float(r_d.max())) + 1
+        if H <= 2 * R or W <= 2 * R:
+            return
+        K = int(self.integrate.null_boxes)
+        g = torch.Generator(device=dev)
+        g.manual_seed(self.NULL_SEED + int(frame_index or 0))
+        M = K * self.NULL_CANDIDATES
+        rr = torch.randint(R, H - R, (M,), device=dev, generator=g)
+        cc = torch.randint(R, W - R, (M,), device=dev, generator=g)
+        cand = torch.stack([rr, cc], -1).to(dt)
+        avoid = (
+            torch.cat([positions, found_peaks.to(device=dev, dtype=dt)])
+            if found_peaks is not None and len(found_peaks) > 0
+            else positions
+        )
+        far = torch.cdist(cand, avoid).amin(1) > R
+        ok = far & (valid_mask[rr, cc] if valid_mask is not None else True)
+        take = torch.where(ok)[0][:K]
+        if take.numel() == 0:
+            return
+        centres = cand[take]
+        near = torch.cdist(centres, positions).argmin(1)
+        box_radii = (r_d[near], r_in[near], r_out[near])
+        (
+            _,
+            intensity,
+            _,
+            _,
+            background,
+            n_pix,
+            bg_model,
+            _,
+            n_masked,
+            model_var,
+            model_var_photon,
+        ) = integrate_rings(
+            centres,
+            excess,
+            var,
+            mean=mean.to(excess.dtype),
+            pixel_valid=valid_mask,
+            adu_per_photon=self._signal_gain(),
+            n_bg=self._bg_annulus_pixels,
+            radii=box_radii,
+            var_scale2=self._var_scale2,
+            rho=self._pixel_rho,
+            local_radii=self._local_radii,
+            **self._integration_maps(dev),
+        )
+        nb_excess = intensity + n_pix.to(intensity.dtype) * background - bg_model
+        boxes = dict(
+            positions=centres,
+            excess=nb_excess,
+            model_var=model_var,
+            model_var_photon=model_var_photon,
+            background_model=bg_model,
+            n_pixels=n_pix,
+            n_masked=n_masked,
+        )
+        for r in crystals:
+            r.null_boxes = boxes
+
     def _integrate_result(
         self,
         result: IndexResult,
@@ -1451,6 +1612,8 @@ class Indexer:
                 "bg_model_var",
                 "n_masked",
                 "n_overlap",
+                "model_var",
+                "model_var_photon",
             ):
                 setattr(result, "predicted_" + name, excess.new_empty(0))
             return
@@ -1465,15 +1628,21 @@ class Indexer:
             bg_model,
             bg_var,
             n_masked,
+            model_var,
+            model_var_photon,
         ) = integrate_rings(
             positions,
             excess,
             var,
             mean=mean.to(excess.dtype) if mean is not None else None,
             pixel_valid=valid_mask,
-            adu_per_photon=self._adu_per_photon(),
+            adu_per_photon=self._signal_gain(),
             n_bg=self._bg_annulus_pixels,
             radii=radii,
+            var_scale2=self._var_scale2,
+            rho=self._pixel_rho,
+            local_radii=self._local_radii,
+            **self._integration_maps(excess.device),
         )
         peak_res_nm = None
         if result.positions.numel() > 0:
@@ -1548,6 +1717,8 @@ class Indexer:
         result.predicted_bg_model = bg_model[keep]
         result.predicted_bg_model_var = bg_var[keep]
         result.predicted_n_masked = n_masked[keep]
+        result.predicted_model_var = model_var[keep]
+        result.predicted_model_var_photon = model_var_photon[keep]
         result._integration_positions = positions
         result._integration_radius = torch.as_tensor(
             radii[0], dtype=positions.dtype, device=positions.device

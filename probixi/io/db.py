@@ -99,6 +99,21 @@ _REFLECTION_COLUMNS = (
     "background_model_var",
     "n_masked",
     "n_overlap",
+    "model_var",
+    "model_var_photon",
+)
+
+_NULL_BOX_COLUMNS = (
+    "frame_id",
+    "fs",
+    "ss",
+    "panel",
+    "n_pixels",
+    "n_masked",
+    "background_model",
+    "excess",
+    "model_var",
+    "model_var_photon",
 )
 
 _PANEL_COLUMNS = ("name", "min_fs", "max_fs", "min_ss", "max_ss")
@@ -251,7 +266,22 @@ CREATE TABLE reflections (
     background_model  DOUBLE,
     background_model_var DOUBLE,
     n_masked          INTEGER,
-    n_overlap         INTEGER
+    n_overlap         INTEGER,
+    model_var         DOUBLE,
+    model_var_photon  DOUBLE
+);
+
+CREATE TABLE null_boxes (
+    frame_id          VARCHAR,
+    fs                DOUBLE,
+    ss                DOUBLE,
+    panel             VARCHAR,
+    n_pixels          INTEGER,
+    n_masked          INTEGER,
+    background_model  DOUBLE,
+    excess            DOUBLE,
+    model_var         DOUBLE,
+    model_var_photon  DOUBLE
 );
 
 CREATE TABLE peaks (
@@ -270,6 +300,7 @@ CREATE INDEX idx_reflections_frame ON reflections(frame_id);
 CREATE INDEX idx_reflections_crystal ON reflections(crystal_id);
 CREATE INDEX idx_crystals_frame ON crystals(frame_id);
 CREATE INDEX idx_peaks_frame ON peaks(frame_id);
+CREATE INDEX idx_null_boxes_frame ON null_boxes(frame_id);
 """
 
 
@@ -418,6 +449,7 @@ class DuckDBOffloader(_StreamWriter):
         self._frame_rows: list[tuple] = []
         self._refl_chunks: list[tuple] = []
         self._peak_chunks: list[tuple] = []
+        self._null_chunks: list[tuple] = []
         self._n_refl = 0
         self._n_peak = 0
         self._seen: set[int] = set()
@@ -538,6 +570,9 @@ class DuckDBOffloader(_StreamWriter):
             scale_sigma=crystals[0].scale_sigma if crystals else None,
         )
         self._peak_chunks.append((fid, peaks))
+        boxes = next((c.null_boxes for c in crystals if getattr(c, "null_boxes", None)), None)
+        if boxes is not None:
+            self._null_chunks.append((fid, _null_box_host(boxes)))
         self._refl_chunks += refl_chunks
         self._crystal_rows += crystal_rows
         self._frame_rows.append(frame)
@@ -604,7 +639,7 @@ class DuckDBOffloader(_StreamWriter):
             return
         batch = copy.copy(self)
         self._frame_rows, self._crystal_rows = [], []
-        self._refl_chunks, self._peak_chunks = [], []
+        self._refl_chunks, self._peak_chunks, self._null_chunks = [], [], []
         self._recip_scale = {}
         self._n_refl = self._n_peak = 0
         self._inserting = self._inserter.submit(batch._flush)
@@ -712,7 +747,14 @@ class DuckDBOffloader(_StreamWriter):
             extras = np.array(extras) if extras else np.full((3, pos.shape[1]), np.nan)
             flags = _reflection_flags(result)
             flags = np.array(flags) if flags else np.full((2, pos.shape[1]), np.nan)
-            extras = np.vstack([extras, flags])
+            model = np.array(
+                [
+                    _nan_array(getattr(result, name, None), pos.shape[1])
+                    for name in ("predicted_model_var", "predicted_model_var_photon")
+                ],
+                dtype=np.float64,
+            ).reshape(2, pos.shape[1])
+            extras = np.vstack([extras, flags, model])
         else:
             indexed = _to_array(result.indexed_mask, dtype=bool)
             pos = _to_array(result.positions)[indexed].T
@@ -726,7 +768,7 @@ class DuckDBOffloader(_StreamWriter):
                     zero,
                 ]
             )
-            extras = np.full((5, pos.shape[1]), np.nan)
+            extras = np.full((7, pos.shape[1]), np.nan)
         # an integrated disk with no usable pixel (sigma 0) is kept, flagged
         keep = np.isfinite(vals[1])
         if result.predicted_hkl is None:
@@ -855,6 +897,7 @@ class DuckDBOffloader(_StreamWriter):
             ("crystals", _columns(_CRYSTAL_COLUMNS, self._crystal_rows)),
             ("reflections", self._refl_table()),
             ("peaks", peaks),
+            ("null_boxes", self._null_table()),
         ):
             if columns:
                 self._insert(table, columns)
@@ -862,6 +905,7 @@ class DuckDBOffloader(_StreamWriter):
         self._crystal_rows.clear()
         self._refl_chunks.clear()
         self._peak_chunks.clear()
+        self._null_chunks.clear()
         self._recip_scale.clear()
         self._n_refl = self._n_peak = 0
 
@@ -893,7 +937,9 @@ class DuckDBOffloader(_StreamWriter):
         cid, fid, pos, hkl, vals, extras = zip(*self._refl_chunks)
         n = [p.shape[1] for p in pos]
         row, col = np.concatenate(pos, axis=1)
-        n_pix, bg_model, bg_var, n_masked, n_overlap = np.concatenate(extras, axis=1)
+        n_pix, bg_model, bg_var, n_masked, n_overlap, model_var, model_var_photon = np.concatenate(
+            extras, axis=1
+        )
         recorded = ~np.isnan(n_pix)
         columns = (
             np.repeat(cid, n),
@@ -909,8 +955,32 @@ class DuckDBOffloader(_StreamWriter):
             (bg_var, np.isfinite(bg_var)),
             _int_column(n_masked),
             _int_column(n_overlap),
+            (model_var, np.isfinite(model_var)),
+            (model_var_photon, np.isfinite(model_var_photon)),
         )
         return dict(zip(_REFLECTION_COLUMNS, columns))
+
+    def _null_table(self) -> dict:
+        if not self._null_chunks:
+            return {}
+        fid, chunks = zip(*self._null_chunks)
+        n = [c.shape[1] for c in chunks]
+        row, col, npix, nmask, bg_model, excess, model_var, model_var_photon = (
+            np.concatenate(chunks, axis=1)
+        )
+        columns = (
+            np.repeat(fid, n),
+            col + 0.5,
+            row + 0.5,
+            self._panels_for(col, row),
+            _int_column(npix),
+            _int_column(nmask),
+            (bg_model, np.isfinite(bg_model)),
+            (excess, np.isfinite(excess)),
+            (model_var, np.isfinite(model_var)),
+            (model_var_photon, np.isfinite(model_var_photon)),
+        )
+        return dict(zip(_NULL_BOX_COLUMNS, columns))
 
     def _panels_for(self, fs: np.ndarray, ss: np.ndarray) -> np.ndarray:
         if not self._panels:
@@ -964,6 +1034,24 @@ def _to_array(t, n: int = 0, dtype=np.float64) -> np.ndarray:
     if t is None:
         return np.zeros(n, dtype=dtype)
     return t.detach().cpu().numpy().astype(dtype)
+
+
+def _null_box_host(boxes: dict) -> np.ndarray:
+    """A frame's spot-free boxes (``IndexResult.null_boxes``) as one (8, K) float64
+    array: row, col, n_pixels, n_masked, background_model, excess, model_var,
+    model_var_photon."""
+    pos = boxes["positions"]
+    cols = [
+        pos[:, 0],
+        pos[:, 1],
+        boxes["n_pixels"],
+        boxes["n_masked"],
+        boxes["background_model"],
+        boxes["excess"],
+        boxes["model_var"],
+        boxes["model_var_photon"],
+    ]
+    return np.stack([_to_array(c).astype(np.float64).reshape(-1) for c in cols])
 
 
 def _reflection_extras(result) -> tuple:

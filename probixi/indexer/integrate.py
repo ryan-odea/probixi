@@ -10,6 +10,7 @@ A_INV_TO_NM_INV = 10.0
 MIN_ANNULUS_PIXELS = 10  # fewest pixels for an empirical background estimate
 SHELL_K_MAX = 4  # largest ring a shell may add to its disk
 SHELL_Z_MIN = 5.0  # significance a shell needs to widen its disk
+SHELL_Z_GAIN = 1.0  # standard errors by which a wider disk must beat a smaller one's S/N
 PROFILE_FLOOR = 0.02  # the disk ends where the Gaussian core falls to this fraction
 PROFILE_FIT_ABOVE = 0.1  # rings above this fraction of the centre enter the fit
 ANNULUS_GAP = 1.0  # pixels between the disk and the annulus
@@ -143,6 +144,12 @@ def radius_by_shell(
     squares: Tensor,
     base: float,
 ) -> list[float]:
+    """The disk radius (px) of each |q| shell from its stacked profile.
+
+    A shell's disk is the smallest one whose background-limited S/N is within 2%
+    of the best disk's, or falls short of it by at most ``SHELL_Z_GAIN`` standard
+    errors of the difference (the one-standard-error rule).
+    """
     k_max, z_min = SHELL_K_MAX, SHELL_Z_MIN
     n_ring = _ring_pixel_counts(sums.shape[1] - 1, sums.device)
     out, r = [], float(base)
@@ -152,9 +159,17 @@ def radius_by_shell(
         p = p - p[k_max + 2 :].mean()  # baseline from the rings beyond k_max + 1
         S = torch.cumsum(p * n_ring, 0)[1 : k_max + 1]
         V = torch.cumsum(se2 * n_ring * n_ring, 0)[1 : k_max + 1]
-        snr = S / torch.cumsum(n_ring, 0)[1 : k_max + 1].sqrt()
+        N = torch.cumsum(n_ring.to(S), 0)[1 : k_max + 1]
+        snr = S / N.sqrt()
         if float(snr.max()) > 0:  # r is kept without positive stacked signal
-            k = int(torch.nonzero(snr >= 0.98 * snr.max())[0])
+            b = int(snr.argmax())
+            # sd of snr[b] - snr[j]: S[j] enters both, the rings past j only snr[b]
+            sd = (
+                V * (N[b].rsqrt() - N.rsqrt()) ** 2
+                + (V[b] - V).clamp_min(0.0) / N[b]
+            ).sqrt()
+            close = (snr >= 0.98 * snr[b]) | (snr[b] - snr <= SHELL_Z_GAIN * sd)
+            k = int(torch.nonzero(close)[0])
             if float(S[k]) > z_min * math.sqrt(float(V[k])):
                 r = max(r, k + 1.5)
         out.append(r)
@@ -352,6 +367,118 @@ def _stamp_offsets(extent: int, device) -> tuple[Tensor, Tensor, Tensor]:
     return dr, dc, dr**2 + dc**2
 
 
+def sum_variance(weights: Tensor, var: Tensor, extent: int, rho=()) -> Tensor:
+    """Variance of ``sum_p w_p x_p`` over each of N square stamps.
+
+    ``weights`` and ``var`` are (N, S*S), row-major over the (2 extent + 1)^2
+    stamp of :func:`_stamp_offsets`. ``rho`` holds ``((dy, dx), r)`` pairs: the
+    correlation of a pixel with its neighbour at (dy, dx), and so at (-dy, -dx).
+    """
+    s = weights * var.clamp_min(0.0).sqrt()
+    total = (s * s).sum(1)
+    S = 2 * extent + 1
+    s2 = s.view(-1, S, S)
+    for (dy, dx), r in rho:
+        if not r:
+            continue
+        i0, i1 = max(0, -dy), S - max(0, dy)
+        j0, j1 = max(0, -dx), S - max(0, dx)
+        pairs = s2[:, i0:i1, j0:j1] * s2[:, i0 + dy : i1 + dy, j0 + dx : j1 + dx]
+        total = total + 2.0 * float(r) * pairs.sum((1, 2))
+    return total
+
+
+@lru_cache(maxsize=8)
+def _annulus_kernel(inner: int, outer: int, dtype, device) -> Tensor:
+    k = torch.ones((1, 1, 2 * outer + 1, 2 * outer + 1), dtype=dtype, device=device)
+    k[..., outer - inner : outer + inner + 1, outer - inner : outer + inner + 1] = 0.0
+    return k
+
+
+def local_coefficient(weight: Tensor, mask: Tensor, inner: int, outer: int) -> Tensor:
+    """``w / count`` (H, W): what one pixel of a pixel's local annulus weighs in that
+    pixel's model background."""
+    m = mask.to(weight.dtype)[None, None]
+
+    def box(r: int) -> Tensor:
+        return (
+            torch.nn.functional.avg_pool2d(
+                m, 2 * r + 1, stride=1, padding=r, count_include_pad=True
+            )
+            * (2 * r + 1) ** 2
+        )
+
+    count = (box(outer) - box(inner))[0, 0].clamp_min(1.0)
+    return weight.reshape(mask.shape) / count
+
+
+def model_background_variance(
+    use: Tensor,
+    centre: Tensor,
+    fid: Tensor,
+    extent: int,
+    disk_extent: int,
+    var: Tensor,
+    var_scale2: float = 1.0,
+    rho=(),
+    read: Tensor | None = None,
+    local_coef: Tensor | None = None,
+    local_mask: Tensor | None = None,
+    local_radii: tuple[int, int] = (4, 9),
+    chunk: int = 8192,
+) -> tuple[Tensor, Tensor]:
+    """``A``, the noise model's variance of a disk sum less the model background
+    under it, and its photon part, (N,) each."""
+    N = use.shape[0]
+    F, H, W = var.shape
+    dt, dev = var.dtype, var.device
+    if N == 0:
+        e = var.new_zeros(0)
+        return e, e
+    inner, outer = local_radii
+    local = local_coef is not None and local_mask is not None
+    Ed = min(int(disk_extent), int(extent))
+    E2 = Ed + (outer if local else 0)
+    S, Sd, S2 = 2 * extent + 1, 2 * Ed + 1, 2 * E2 + 1
+    c0 = extent - Ed
+    disk = use.view(N, S, S)[:, c0 : c0 + Sd, c0 : c0 + Sd].to(dt)
+    pad = E2 - Ed
+    dr, dc, _ = _stamp_offsets(E2, dev)
+    flat_var = var.reshape(-1)
+    kernel = _annulus_kernel(inner, outer, dt, dev) if local else None
+    out_a, out_p = [], []
+    for lo in range(0, N, chunk):
+        hi = min(N, lo + chunk)
+        d = torch.nn.functional.pad(disk[lo:hi], (pad, pad, pad, pad)).reshape(
+            hi - lo, S2 * S2
+        )
+        rr = centre[lo:hi, 0, None] + dr
+        cc = centre[lo:hi, 1, None] + dc
+        inb = (rr >= 0) & (rr < H) & (cc >= 0) & (cc < W)
+        pix = rr.clamp(0, H - 1) * W + cc.clamp(0, W - 1)
+        v = torch.where(inb, flat_var[fid[lo:hi, None] * (H * W) + pix], 0.0) / float(
+            var_scale2
+        )
+        weights = d
+        if local:
+            src = d * torch.where(inb, local_coef.reshape(-1)[pix].to(dt), 0.0)
+            spread = torch.nn.functional.conv2d(
+                src.view(-1, 1, S2, S2), kernel, padding=outer
+            ).view(hi - lo, -1)
+            weights = d - spread * (inb & local_mask.reshape(-1)[pix]).to(dt)
+        a = sum_variance(weights, v, E2, rho)
+        if read is None:
+            p = a
+        else:
+            photon = (v - torch.where(inb, read.reshape(-1)[pix].to(dt), 0.0)).clamp_min(
+                0.0
+            )
+            p = sum_variance(weights, photon, E2, rho)
+        out_a.append(a)
+        out_p.append(p)
+    return torch.cat(out_a), torch.cat(out_p)
+
+
 @torch.no_grad()
 def integrate_rings(
     pred_positions: Tensor,
@@ -363,13 +490,26 @@ def integrate_rings(
     n_bg: float | None = None,
     *,
     radii: tuple[float, float, float],
+    var_scale2: float = 1.0,
+    rho=(),
+    read: Tensor | None = None,
+    local_coef: Tensor | None = None,
+    local_mask: Tensor | None = None,
+    local_radii: tuple[int, int] = (4, 9),
 ) -> tuple[Tensor, ...]:
+    """Disk-minus-annulus intensities of the reflections at ``pred_positions``.
+
+    ``sigma`` is the noise model's: the variance of the disk sum less ``n / nb``
+    times the annulus sum, from ``var / var_scale2`` with neighbour correlations
+    ``rho``, plus ``adu_per_photon`` times the positive intensity. The last two
+    outputs are ``model_var`` and its photon part ``model_var_photon``.
+    """
     if mean is None:
         raise ValueError("circular integration requires the background mean image")
     positions = pred_positions
     if not len(positions):
         empty = excess.new_empty(0)
-        return (positions, empty, empty) + (empty,) * 6
+        return (positions, empty, empty) + (empty,) * 8
     # Disk minus annulus on the raw frame; see docs/overview/indexing.md, Integration
     raw = excess + mean
     # each radius is a scalar or one value per centre
@@ -378,7 +518,8 @@ def integrate_rings(
         for r in radii
     )
     # One (2 ceil(r_out) + 1)^2 stamp per centre; radius holds squared offsets
-    dr, dc, radius = _stamp_offsets(math.ceil(float(r_out.max())), raw.device)
+    extent = math.ceil(float(r_out.max()))
+    dr, dc, radius = _stamp_offsets(extent, raw.device)
     center = positions.round().long()
     rr = center[:, 0, None] + dr
     cc = center[:, 1, None] + dc
@@ -391,7 +532,6 @@ def integrate_rings(
     nb = bgmask.sum(1)
     background = torch.where(bgmask, pixels, 0).sum(1) / nb.clamp_min(1)
     net = pixels - background[:, None]
-    bgvariance = torch.where(bgmask, net**2, 0).sum(1) / (nb - 1).clamp_min(1)
     disk = (radius <= r_disk**2).expand_as(ok)
     use = ok & disk
     # A pixel inside several disks counts only for its nearest centre
@@ -418,23 +558,30 @@ def integrate_rings(
     use = wins & (owner[inverse] == cid)
     n = use.sum(1)
     intensity = torch.where(use, net, 0).sum(1)
-    totalvar = (
-        n * bgvariance * (1 + n / nb.clamp_min(1))
-        + intensity.clamp_min(0) * adu_per_photon
-    )
+    pixel_var = var.flatten()[flat]
+    # the noise model's variance of the disk sum less n/nb times the annulus sum
+    weights = use.to(raw.dtype) - torch.where(
+        nb > 0, n / nb.clamp_min(1), 0.0
+    ).to(raw.dtype)[:, None] * bgmask.to(raw.dtype)
+    totalvar = sum_variance(weights, pixel_var / float(var_scale2), extent, rho)
+    totalvar = totalvar + intensity.clamp_min(0) * adu_per_photon
     sigma = totalvar.clamp_min(1e-12).sqrt()
-    model_var_sum = torch.where(use, var.flatten()[flat], torch.zeros_like(pixels)).sum(
-        1
-    )
-    model_var = model_var_sum
-    if n_bg is not None and n_bg > 0:
-        model_var = model_var * (1.0 + n / float(n_bg))
-    # Too few annulus pixels: sigma from the noise model's variance under the disk
-    fallback = (
-        (model_var + intensity.clamp_min(0) * adu_per_photon).clamp_min(1e-12).sqrt()
-    )
-    sigma = torch.where(nb >= MIN_ANNULUS_PIXELS, sigma, fallback)
     sigma = torch.where(n > 0, sigma, torch.zeros_like(sigma))
+    model_var_sum = torch.where(use, pixel_var, torch.zeros_like(pixels)).sum(1)
+    model_var, model_var_photon = model_background_variance(
+        use,
+        center,
+        torch.zeros(len(positions), dtype=torch.long, device=raw.device),
+        extent,
+        math.ceil(float(r_disk.max())),
+        var.reshape(1, *raw.shape),
+        var_scale2,
+        rho,
+        read,
+        local_coef,
+        local_mask,
+        local_radii,
+    )
     peak = torch.where(use, net, float("-inf")).amax(1)
     peak = torch.where(torch.isfinite(peak), peak, 0)
     bg_model = torch.where(use, mean.flatten()[flat], torch.zeros_like(pixels)).sum(1)
@@ -454,6 +601,8 @@ def integrate_rings(
         bg_model,
         bg_model_var,
         n_masked,
+        model_var,
+        model_var_photon,
     )
 
 
