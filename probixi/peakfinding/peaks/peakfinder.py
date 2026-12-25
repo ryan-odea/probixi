@@ -501,6 +501,10 @@ class PeakFinder:
             )
         return out
 
+    def __getstate__(self):
+        # cached filter responses are weak references that belong to this process
+        return {k: v for k, v in self.__dict__.items() if k != "_mf_cache"}
+
     @torch.no_grad()
     def prepare(self, frames: Tensor, views, means: Tensor, variances: Tensor) -> None:
         # matched-filter responses of a (B, H, W) stack under per-frame means and variances

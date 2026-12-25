@@ -312,6 +312,10 @@ class NoiseModel(nn.Module):
         # adapt the prediction to the frame before it is scored; a per-frame model overrides
         return
 
+    def __getstate__(self):
+        # masks remembered at load are weak references that belong to this process
+        return {k: v for k, v in self.__dict__.items() if k != "_cleaned"}
+
     def remember_cleaned(self, frames: Iterable[Tensor], ok: Iterable[Tensor]) -> None:
         # frames cleaned at load and their masks, which clean returns instead of re-testing
         self._cleaned = [(weakref.ref(f), k) for f, k in zip(frames, ok)]

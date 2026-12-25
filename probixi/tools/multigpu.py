@@ -246,6 +246,7 @@ class BlockConfig:
     random_seed: int = 1988
     target_noise_peaks: Union[float, str, None] = 5.0
     noise_mode: str = "online"
+    radial_noise: bool = False
     warmup_frames: int = 16
     noise_decay: float = 1.0
     flux_variance: Optional[bool] = None
@@ -291,6 +292,7 @@ def _warm_noise(p, lo: int, cfg) -> int:
     if (
         lo <= cfg.start
         or cfg.noise_mode != "online"
+        or cfg.radial_noise
         or cfg.recalibrate_every is not None
     ):
         return 0
@@ -362,6 +364,7 @@ def _calibrated(dev: torch.device, cfg: BlockConfig) -> Probixi:
         cell_file=cfg.cell_file,
         mask_file=cfg.mask_file,
         noise_mode=cfg.noise_mode,  # type: ignore[arg-type]
+        radial_noise=cfg.radial_noise,
         warmup_frames=cfg.warmup_frames,
         noise_decay=cfg.noise_decay,
         flux_variance=cfg.flux_variance,
@@ -708,6 +711,7 @@ def run_data_parallel(
     random_seed: int = 1988,
     target_noise_peaks: Union[float, str, None] = 5.0,
     noise_mode: str = "online",
+    radial_noise: bool = False,
     warmup_frames: int = 16,
     noise_decay: float = 1.0,
     flux_variance: Optional[bool] = None,
@@ -824,6 +828,7 @@ def run_data_parallel(
         calibration_seed=torch.initial_seed(),
         target_noise_peaks=target_noise_peaks,
         noise_mode=noise_mode,
+        radial_noise=radial_noise,
         warmup_frames=warmup_frames,
         noise_decay=noise_decay,
         flux_variance=flux_variance,

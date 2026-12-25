@@ -168,6 +168,82 @@ def test_peak_stream_recovers_planted_positions(run_files, geom_path):
     assert matched >= int(0.7 * truth.positions.shape[0])
 
 
+def _radial_pipeline(lst_path, geom_path) -> Probixi:
+    px = Probixi(
+        list_file=lst_path,
+        geometry_file=geom_path,
+        cell_file=CELL_FIXTURE,
+        seed=SEED,
+        refine=REFINE,
+        warmup_frames=4,
+        radial_noise=True,
+    )
+    px.calibrate(n_seed=N_NOISE, target_noise_peaks=5.0)
+    return px
+
+
+def test_radial_stream_fits_on_a_random_draw_and_models_each_frame(run_files, geom_path):
+    from probixi.peakfinding.noise.radial_frame import FrameRadialNoise, RadialScale
+
+    lst_path, _, truth = run_files
+    px = _radial_pipeline(lst_path, geom_path)
+    assert isinstance(px.noise, FrameRadialNoise) and px.noise.per_frame
+    assert px.flux_variance is False
+    assert isinstance(px._scale_ref, RadialScale)
+    # the draw takes the whole run when it has fewer frames than radial_frames
+    assert px.noise_fit.n_frames == N_NOISE + N_PLANTED
+    frames = list(px.frames(start=N_NOISE, stop=N_NOISE + 1))
+    peaks = px.peak_stream(frames, start_index=N_NOISE).collect_peaks()
+    # the stream left the fitted constants alone and modelled the frame itself
+    assert px.noise.per_frame
+    det = torch.tensor([[p.row, p.col] for p in peaks], dtype=torch.float32)
+    assert det.shape[0] > 0
+    matched = sum(
+        float(torch.linalg.vector_norm(det - t, dim=1).min()) < 2.0
+        for t in truth.positions
+    )
+    assert matched >= int(0.7 * truth.positions.shape[0])
+
+
+def test_radial_calibration_survives_torch_save(tmp_path, run_files, geom_path):
+    # multi-GPU ranks load the calibrated pipeline from a torch.save file
+    lst_path, _, _ = run_files
+    px = _radial_pipeline(lst_path, geom_path)
+    list(px.peak_stream(px.frames(start=N_NOISE, stop=N_NOISE + 1), start_index=N_NOISE))
+    path = tmp_path / "cal.pt"
+    torch.save(px, path)
+    back = torch.load(path, weights_only=False)
+    assert back.noise.per_frame
+    peaks = back.peak_stream(
+        back.frames(start=N_NOISE, stop=N_NOISE + 1), start_index=N_NOISE
+    ).collect_peaks()
+    assert len(peaks) > 20
+
+
+def test_radial_recalibration_refits_each_segment(run_files, geom_path):
+    lst_path, _, _ = run_files
+    px = _radial_pipeline(lst_path, geom_path)
+    first = px.noise
+    results = px.index_frame_stream(
+        px.frames(start=0, stop=N_NOISE + N_PLANTED),
+        batch_size=N_PLANTED,
+        recalibrate_every=5,
+    ).collect()
+    assert len(results) == N_NOISE + N_PLANTED
+    assert px.noise is not first and px.noise.per_frame
+    # the last segment's fit drew only from that segment, clipped to the run
+    assert px.noise_fit.n_frames == N_NOISE + N_PLANTED - 5
+
+
+def test_cli_radial_stream_writes_crystals(tmp_path, run_files, geom_path):
+    lst_path, _, _ = run_files
+    out = tmp_path / "radial.stream"
+    with pytest.warns(UserWarning, match="Stream output"):
+        result = _cli_run(out, lst_path, geom_path, "--radial-noise")
+    assert result.exit_code == 0, result.output
+    assert "--- Begin crystal" in out.read_text()
+
+
 def test_index_stream_yields_index_results_recovering_cell(
     run_files, geom_path, pipeline_cell
 ):

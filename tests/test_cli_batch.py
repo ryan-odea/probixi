@@ -67,5 +67,18 @@ def test_multi_gpu_path_does_not_receive_the_batch_options(inputs, monkeypatch):
     args = base + ["-o", str(tmp / "out.duckdb"), "--quiet", "--devices", "cpu,cpu"]
     result = CliRunner().invoke(cli.main, args)
     assert result.exit_code == 0, result.output
-    assert seen and "batch" not in seen and "radial_noise" not in seen
+    assert seen and "batch" not in seen
+    assert seen["radial_noise"] is False  # off without --batch unless asked
+
+
+def test_radial_noise_reaches_the_multi_gpu_path(inputs, monkeypatch):
+    import probixi.tools.multigpu as multigpu
+
+    seen = {}
+    monkeypatch.setattr(multigpu, "run_data_parallel", lambda *a, **kw: seen.update(kw))
+    tmp, base = inputs
+    args = base + ["-o", str(tmp / "out.duckdb"), "--quiet", "--devices", "cpu,cpu"]
+    result = CliRunner().invoke(cli.main, args + ["--radial-noise"])
+    assert result.exit_code == 0, result.output
+    assert seen["radial_noise"] is True
 

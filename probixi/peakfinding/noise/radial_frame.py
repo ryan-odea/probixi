@@ -59,6 +59,8 @@ def deviance_z(x: Tensor, mean: Tensor, read: Tensor, gain: float) -> Tensor:
 
 def _photon_transfer(level: Tensor, var: Tensor) -> float:
     # slope of the binned photon-transfer line, else the median variance-to-level ratio
+    if level.numel() == 0:
+        raise ValueError("radial fit: no pixel varies across the fit frames")
     line = binned_line(level, var, PTC_BINS, PTC_MIN)
     if line is not None and line[1] > 1e-6:
         return float(line[1])
@@ -118,6 +120,13 @@ class FrameRadialNoise(NoiseModel):
     @property
     def per_frame(self) -> bool:
         return self._radial is not None
+
+    def __getstate__(self):
+        # cached frame models are weak references that belong to this process
+        state = super().__getstate__()
+        state.pop("_cache", None)
+        state.pop("_last", None)
+        return state
 
     def reset(self) -> None:
         # refitting: plain running updates until fit_radial

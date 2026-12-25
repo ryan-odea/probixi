@@ -59,7 +59,9 @@ from .peakfinding.noise import (
     calibrate_threshold,
     fit_photon_transfer,
 )
+from .peakfinding.noise.file_fit import DECODE_BATCH, BatchFit, Cleaned, clean, fit_batch
 from .peakfinding.noise.model import flag_regions, value_ok
+from .peakfinding.noise.radial_frame import FIT_FRAMES, FrameRadialNoise, RadialScale
 
 PathLike = Union[str, Path]
 
@@ -225,6 +227,15 @@ class Probixi:
     noise_mode : {"online", "per_frame"}, default "online"
         ``online`` keeps updating the background after calibration;
         ``per_frame`` rebuilds it for each frame.
+    radial_noise : bool, default False
+        Model each frame's background as its own ring profile over a per-pixel
+        model (response, read variance, gain, neighbour correlations) fitted to
+        the seed frames, refitted at each ``recalibrate_every`` boundary; the
+        stream then stops updating the running model (docs/overview/peakfinding.md).
+    radial_frames : int, default 400
+        Frames drawn at random from the run (or the recalibration segment) to fit
+        the radial model's per-pixel constants; blanks among them give the read
+        variance.
     warmup_frames : int, default 16
         Frames seen before zero-variance pixels are masked as dead.
     noise_decay : float, default 1.0
@@ -304,6 +315,8 @@ class Probixi:
     mask_file: Optional[PathLike] = None
 
     noise_mode: Literal["per_frame", "online"] = "online"
+    radial_noise: bool = False
+    radial_frames: int = FIT_FRAMES
     warmup_frames: int = 16
     noise_decay: float = 1.0
     finder_kappa: float = 10.0
@@ -354,6 +367,8 @@ class Probixi:
     _frame_scales: dict = field(default_factory=dict, init=False, repr=False)
     _calibration_options: dict = field(default_factory=dict, init=False, repr=False)
     _calibration_boundary: int = field(default=0, init=False, repr=False)
+    _noise_span: Optional[tuple[int, int]] = field(default=None, init=False, repr=False)
+    noise_fit: Optional[BatchFit] = field(default=None, init=False, repr=False)
     _h5_mask: Optional[Tensor] = field(default=None, init=False, repr=False)
     _h5_mask_loaded: bool = field(default=False, init=False, repr=False)
     _beamstop_qmin: Optional[float] = field(default=None, init=False, repr=False)
@@ -595,9 +610,12 @@ class Probixi:
             indices=indices,
         )
 
-    def _sample_frame_indices(self, k: int, exclude: Iterable[int] = ()) -> list[int]:
+    def _sample_frame_indices(
+        self, k: int, exclude: Iterable[int] = (), span: Optional[tuple[int, int]] = None
+    ) -> list[int]:
         skip = set(exclude)
-        pool = [i for i in range(int(self.metadata.n_frames)) if i not in skip]
+        lo, hi = span or (0, int(self.metadata.n_frames))
+        pool = [i for i in range(lo, min(hi, int(self.metadata.n_frames))) if i not in skip]
         return sorted(random.Random(self.random_seed).sample(pool, min(k, len(pool))))
 
     def _frames_at(self, indices: Iterable[int]) -> Iterator[Tensor]:
@@ -731,7 +749,8 @@ class Probixi:
             for r0, r1, c0, c1 in panels:
                 covered[r0:r1, c0:c1] = True
             valid &= covered
-        self._noise = NoiseModel(
+        model = FrameRadialNoise if self.radial_noise else NoiseModel
+        self._noise = model(
             frame_size=frame_size,
             mode=self.noise_mode,
             decay=self.noise_decay,
@@ -1022,10 +1041,44 @@ class Probixi:
         Probixi
             Self.
         """
+        if self.radial_noise:
+            stack = _FrameStack(frames)
+            self._ensure_built(stack.decode([0])[0])
+            self.noise_fit = fit_batch(self.noise, stack, self.dtype)
+            return self
         for item in frames:
             self._ensure_built(item)
             self._update_noise(item)
         return self
+
+    def _clean(self, frames: Tensor) -> Cleaned:
+        # the data cleaning step at load, with the fill of the radial fit
+        noise = self._noise
+        return clean(
+            noise, frames, self.dtype, noise.frame_fill if noise is not None else None
+        )
+
+    def _prepared(self, frames: Tensor, ok: Optional[Tensor] = None):
+        # fit the stack's frame models together; each frame keeps its mask from loading
+        views = frames.unbind(0)
+        if ok is not None and self._noise is not None:
+            self._noise.remember_cleaned(views, ok.unbind(0))
+        if self._noise is not None and self._noise.per_frame:
+            means, variances = self._noise.prepare(frames, views)
+            if self._finder is not None:
+                self._finder.prepare(frames, views, means, variances)
+        return views
+
+    def _stream_frames(self, frames: Iterable[Tensor]) -> Iterator[Tensor]:
+        # radial: frames cleaned and modelled in stacks, as batch mode does at load
+        pending: list[Tensor] = []
+        for item in frames:
+            pending.extend(item.unbind(0) if item.ndim == 3 else (item,))
+            if len(pending) >= DECODE_BATCH:
+                yield from self._prepared(*self._clean(torch.stack(pending)))
+                pending = []
+        if pending:
+            yield from self._prepared(*self._clean(torch.stack(pending)))
 
     def noise_diagnostics(
         self,
@@ -1185,6 +1238,14 @@ class Probixi:
             threshold_opts=threshold_opts,
             **opts,
         )
+        noise_frames: Union[Sized, Iterable[Tensor]] = seed
+        if self.radial_noise:
+            # the per-frame model follows the level itself: no flux-variance mode
+            self.flux_variance = False
+            if seed_frames is None or self._noise_span is not None:
+                noise_frames = _FrameSource(
+                    self, self._sample_frame_indices(self.radial_frames, span=self._noise_span)
+                )
         if self._level_ref is None and seed:
             # the candidate pass already measured every drawn seed frame
             lv = sorted(
@@ -1193,13 +1254,14 @@ class Probixi:
                 else (self._frame_level(f) for f in seed)
             )
             self._level_ref = lv[len(lv) // 2]
-        self.fit_noise(seed)
+        self.fit_noise(noise_frames)
         shadow = self._infer_shadow_mask()
         if shadow is not None:
             # refit every background source with the shadow out of the masks
             self._apply_static_exclusion(~shadow)
             self.noise.reset()
-            self.fit_noise(seed)
+            self.fit_noise(noise_frames)
+        del noise_frames
         result = calibrate_noise(self.noise, seed, warm=False, **opts)
         result.apply(self.noise, self.finder)
         self.calibration = result
@@ -1227,7 +1289,9 @@ class Probixi:
                 finder=self.finder,
                 **topts,
             )
-        self._scale_ref = ScaleReference(self.noise)
+        self._scale_ref = (
+            RadialScale(self.noise) if self.noise.per_frame else ScaleReference(self.noise)
+        )
         if self.indexer is not None and self.noise.gain is not None:
             self.indexer._measured_gain = self.noise.gain
         if self.indexer is not None:
@@ -1351,6 +1415,10 @@ class Probixi:
         """
 
         floor = self.blank_frame_floor
+        if self._noise is not None and self._noise.per_frame:
+            # the radial model is fitted, not updated: each frame gets its own profile
+            frames = self._stream_frames(frames)
+            update_noise = False
 
         def _tee() -> Iterator[Tensor]:
             offset = 0
@@ -1523,7 +1591,7 @@ class Probixi:
                 if recalibrate_every:
                     boundary = index // recalibrate_every * recalibrate_every
                     if boundary != self._calibration_boundary:
-                        self._recalibrate(boundary)
+                        self._recalibrate(boundary, boundary + recalibrate_every)
                     limit = boundary + recalibrate_every - index
                 segment = chain(
                     (first,), islice(source, limit - 1) if limit else source
@@ -1612,7 +1680,7 @@ class Probixi:
                 stacklevel=2,
             )
 
-    def _recalibrate(self, boundary: int) -> None:
+    def _recalibrate(self, boundary: int, end: int) -> None:
         options = self._calibration_options.copy()
         reference = self._scale_ref
         self._noise = self._finder = None
@@ -1620,15 +1688,23 @@ class Probixi:
         self.threshold_calibration = None
         device = torch.device(self.device or "cpu")
         devices = [device.index or 0] if device.type == "cuda" else []
-        with torch.random.fork_rng(devices=devices):
-            torch.manual_seed(boundary)
-            self.calibrate(
-                seed_frames=_FrameSource(
-                    self, range(boundary, boundary + options["n_seed"])
-                ),
-                **options,
-            )
-        self._scale_ref = reference
+        # a last segment shorter than the seed draw takes the frames it has
+        last = int(self.metadata.n_frames)
+        self._noise_span = (boundary, min(end, last))
+        try:
+            with torch.random.fork_rng(devices=devices):
+                torch.manual_seed(boundary)
+                self.calibrate(
+                    seed_frames=_FrameSource(
+                        self, range(boundary, min(boundary + options["n_seed"], last))
+                    ),
+                    **options,
+                )
+        finally:
+            self._noise_span = None
+        if not getattr(self._noise, "per_frame", False):
+            # scales stay relative to the first background; a radial scale is absolute
+            self._scale_ref = reference
         self._calibration_boundary = boundary
 
     def scale_stream(
@@ -1727,6 +1803,13 @@ class _FrameSource:
         return len(self._indices)
 
     def __iter__(self) -> Iterator[Tensor]:
+        noise = getattr(self._pipeline, "_noise", None)
+        if noise is not None and noise.per_frame:
+            # a fitted radial model sees frames as the stream does
+            return self._pipeline._stream_frames(self._read())
+        return self._read()
+
+    def _read(self) -> Iterator[Tensor]:
         missing = [i for i in self._indices if i not in self._cache]
         fresh = self._pipeline._frames_at(missing)
         dtype = self._pipeline.dtype
@@ -1760,6 +1843,28 @@ class _FrameSource:
         if self._compact is None:
             self._compact = kept.dtype != frame.dtype
         self._cache[index] = kept
+
+
+class _FrameStack:
+    # n_frames and decode(positions) over calibration frames, as fit_batch reads a file
+    def __init__(self, frames: Iterable[Tensor]):
+        if isinstance(frames, _FrameSource):
+            for _ in frames:  # one ordered read; the device cache serves later passes
+                pass
+            self._source: Optional[_FrameSource] = frames
+            self._frames: list[Tensor] = []
+            self.n_frames = len(frames)
+        else:
+            self._source = None
+            self._frames = [f for t in frames for f in (t.unbind(0) if t.ndim == 3 else (t,))]
+            self.n_frames = len(self._frames)
+
+    def decode(self, positions: Iterable[int]) -> Tensor:
+        pos = list(positions)
+        if self._source is None:
+            return torch.stack([self._frames[i] for i in pos])
+        indices = self._source._indices
+        return torch.stack(list(self._source.subset([indices[i] for i in pos])))
 
 
 def _exact_compact(frame: Tensor) -> Tensor:

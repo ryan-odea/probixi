@@ -111,7 +111,6 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
         "disk",
         "int_radius",
         "batch",
-        "radial_noise",
     ):
         kw.pop(name)
     if kw["cell_file"] is None:
@@ -508,12 +507,12 @@ def _run_batch(
 )
 @click.option(
     "--radial-noise/--no-radial-noise",
-    default=True,
-    show_default=True,
-    help="With --batch: model each frame's background with its own radial "
-    "profile and the file's per-pixel response, read variance and neighbour "
-    "correlations, or keep the file's frozen per-pixel model with the local "
-    "annulus correction.",
+    default=None,
+    help="Model each frame's background with its own radial profile over a "
+    "per-pixel response, read variance and neighbour correlations, fitted to "
+    "each file with --batch, else to frames drawn at random from the run (or "
+    "from each --recalibrate-every segment). Off keeps the frozen per-pixel "
+    "model with the local annulus correction. [default: on with --batch, else off]",
 )
 def main(
     list_file: str,
@@ -556,7 +555,7 @@ def main(
     cell_calibrate_after: int,
     accelerated_calibration: bool,
     batch: bool,
-    radial_noise: bool,
+    radial_noise: Optional[bool],
 ) -> None:
     """Find peaks, index, and integrate every frame of a CrystFEL list file.
 
@@ -564,6 +563,8 @@ def main(
 
     --peaks-only writes peaks without indexing.
     """
+    if radial_noise is None:
+        radial_noise = batch
     opts = dict(locals())
     if not peaks_only and not render and cell_file is None:
         raise click.UsageError(
@@ -643,6 +644,7 @@ def main(
         cell_calibrate_after=cell_calibrate_after,
         accelerated_calibration=accelerated_calibration,
         frame_screen_frac=0.0 if force_all else Probixi.frame_screen_frac,
+        radial_noise=radial_noise,
     )
 
     meta = probixi.metadata
@@ -684,6 +686,14 @@ def main(
             if tc.n_quiet_frames == 0:  # no signal-free seed frame: mirrored tail
                 msg += " (noise from the mirrored tail)"
         msg += f" flux_variance={'on' if probixi.flux_variance else 'off'}"
+        nf = probixi.noise_fit
+        if nf is not None and nf.radial is not None:
+            r = nf.radial
+            msg += (
+                f" radial=on ({nf.n_frames} frames, {nf.n_blank} blank, "
+                f"gain={r.gain:.3g} read_var={r.read_var_median:.3g} "
+                f"dark={r.n_dark} hot={r.n_hot} kappa_rho={r.sharing_factor:.2f})"
+            )
         if probixi.background_fluctuation is not None:
             msg += f" (background fluctuation {probixi.background_fluctuation:.2f})"
         bmr = probixi.beamstop_min_res
