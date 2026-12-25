@@ -551,8 +551,16 @@ def _worker(
 
     cap_torch_threads(max(1, usable_cpus() // workers))
     if devices:
-        # one device per worker, round robin over the devices given
-        kwargs = dict(kwargs, device=devices[rank % len(devices)])
+        device = torch.device(devices[rank % len(devices)])
+        if device.type == "cuda":
+            # only this worker's GPU is visible, as cuda:0, so shared state names one device
+            visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+            index = device.index or 0
+            if visible:
+                index = visible.split(",")[index]
+            os.environ["CUDA_VISIBLE_DEVICES"] = str(index)
+            device = torch.device("cuda", 0)
+        kwargs = dict(kwargs, device=device)
     probixi = BatchProbixi(**kwargs)
     files = list(_run_entries(probixi.metadata))[rank::workers]
     # rank 0 calibrates; the others wait for its constants and take them
