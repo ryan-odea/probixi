@@ -233,6 +233,11 @@ class BatchProbixi(Probixi):
     #: file's frozen per-pixel model with the local annulus correction only
     radial_noise: bool = True
 
+    def __init__(self, *args, radial_noise: bool = True, **kwargs):
+        # a constructor argument, so the workers of run_parallel take it from their kwargs
+        self.radial_noise = radial_noise
+        super().__init__(*args, **kwargs)
+
     def _ensure_built(self, item: torch.Tensor) -> None:
         super()._ensure_built(item)
         if self.radial_noise and type(self._noise) is NoiseModel:
@@ -533,11 +538,21 @@ def load_calibration(probixi: BatchProbixi, path: str) -> None:
 
 
 def _worker(
-    rank: int, workers: int, kwargs: dict, run: dict, parts: list, queue, calibrated
+    rank: int,
+    workers: int,
+    kwargs: dict,
+    run: dict,
+    parts: list,
+    queue,
+    calibrated,
+    devices: Optional[list] = None,
 ) -> None:
     from .tools.multigpu import cap_torch_threads, usable_cpus
 
     cap_torch_threads(max(1, usable_cpus() // workers))
+    if devices:
+        # one device per worker, round robin over the devices given
+        kwargs = dict(kwargs, device=devices[rank % len(devices)])
     probixi = BatchProbixi(**kwargs)
     files = list(_run_entries(probixi.metadata))[rank::workers]
     # rank 0 calibrates; the others wait for its constants and take them
@@ -565,6 +580,7 @@ def run_parallel(
     workers: int,
     probixi_kwargs: dict,
     budget: Optional[int] = None,
+    devices: Optional[list] = None,
     **run,
 ) -> dict:
     """Run :func:`run_batches` in ``workers`` processes and merge their parts.
@@ -574,7 +590,9 @@ def run_parallel(
     constants (:func:`save_calibration`). Each processes every ``workers``-th
     file into a part; :func:`~probixi.tools.multigpu.merge_dbs` then joins the
     parts and fits the model variance and error model on the whole run. The RAM
-    budget is split between the workers.
+    budget is split between the workers. ``devices`` assigns worker ``r`` the
+    device ``devices[r % len(devices)]``; without it every worker uses the device
+    in ``probixi_kwargs``.
     """
     import torch.multiprocessing as mp
 
@@ -591,7 +609,7 @@ def run_parallel(
     procs = [
         ctx.Process(
             target=_worker,
-            args=(r, workers, probixi_kwargs, run, parts, queue, calibrated),
+            args=(r, workers, probixi_kwargs, run, parts, queue, calibrated, devices),
         )
         for r in range(workers)
     ]

@@ -110,6 +110,8 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
         "aperture",
         "disk",
         "int_radius",
+        "batch",
+        "radial_noise",
     ):
         kw.pop(name)
     if kw["cell_file"] is None:
@@ -130,6 +132,84 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
         refine=refine,
         integrate=integrate,
         **kw,
+    )
+
+
+def _run_batch(
+    device_list: Optional[list], opts: dict, refine, integrate, max_lattices
+) -> None:
+    from probixi.batch import BatchProbixi, run_batches, run_parallel
+    from probixi.indexer import SeedConfig
+    from probixi.io import is_duckdb_path
+    from probixi.probixi import Probixi
+
+    o = opts
+    if o["peaks_only"] or o["render"] or o["gif"]:
+        raise click.UsageError(
+            "--batch supports the indexing path only (not --peaks-only, --render, or --gif)"
+        )
+    if not o["output"] or not is_duckdb_path(o["output"]):
+        raise click.UsageError("--batch writes a DuckDB database: give -o a .db or .duckdb path")
+    if o["start"] is not None or o["stop"] is not None:
+        raise click.UsageError("--batch processes whole files: drop --start and --stop")
+    if o["recalibrate_every"] is not None:
+        raise click.UsageError(
+            "--batch fits a background model to each file: drop --recalibrate-every"
+        )
+    kwargs = dict(
+        list_file=o["list_file"],
+        geometry_file=o["geometry_file"],
+        cell_file=o["cell_file"],
+        mask_file=o["mask_file"],
+        noise_mode=o["noise_mode"],
+        warmup_frames=o["warmup_frames"],
+        noise_decay=o["noise_decay"],
+        flux_variance=o["flux_variance"],
+        flux_var_floor=o["flux_var_floor"],
+        random_seed=o["random_seed"],
+        seed=SeedConfig(max_lattices=max_lattices),
+        refine=refine,
+        integrate=integrate,
+        cell_calibrate=o["cell_calibrate"],
+        cell_calibrate_after=o["cell_calibrate_after"],
+        accelerated_calibration=o["accelerated_calibration"],
+        frame_screen_frac=0.0 if o["force_all"] else Probixi.frame_screen_frac,
+        radial_noise=o["radial_noise"],
+    )
+    run = dict(
+        geometry_file=o["geometry_file"],
+        batch_size=o["batch_size"],
+        n_seed=o["seed_frames"],
+        enrich_alpha=o["enrich_alpha"] if o["enrich_gate"] else None,
+        target_noise_peaks=(
+            "auto" if o["target_noise_peaks"] is None else o["target_noise_peaks"]
+        ),
+    )
+    quiet = o["quiet"]
+    devices = device_list or [o["device"] if o["device"] not in (None, "auto") else "cuda"]
+    per_device = 1 if o["workers_per_gpu"] == "auto" else int(o["workers_per_gpu"])
+    workers = len(devices) * per_device
+    if workers == 1:
+        px = BatchProbixi(device=devices[0], **kwargs)
+        if not quiet:
+            click.echo(
+                f"Batch mode: {px.metadata.n_frames} frames in {px.metadata.n_files} "
+                f"file(s), radial noise {'on' if o['radial_noise'] else 'off'}"
+            )
+        stats = run_batches(px, o["output"], log=(lambda m: None) if quiet else click.echo, **run)
+        crystals = sum(f["crystals"] for f in stats.files)
+        indexed = sum(f["indexed"] for f in stats.files)
+        click.echo(
+            f"Wrote {indexed} indexed frame(s), {crystals} crystals to {o['output']} "
+            f"({len(stats.files)} file(s), calibration {stats.calibration_s:.0f} s, "
+            f"total {stats.seconds:.0f} s)"
+        )
+        return
+    devices = [d for d in devices for _ in range(per_device)]
+    res = run_parallel(o["output"], workers, kwargs, devices=devices, **run)
+    click.echo(
+        f"Wrote {res['indexed']} indexed frame(s) to {o['output']} with {workers} "
+        f"workers ({res['seconds']:.0f} s, merge {res['merge_s']:.0f} s)"
     )
 
 
@@ -416,6 +496,25 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     show_default=True,
     help="Accepted lattices pooled before each re-centring during the run.",
 )
+@click.option(
+    "--batch/--no-batch",
+    default=False,
+    show_default=True,
+    help="Process the run file by file (probixi.batch): each file is read into "
+    "memory, decoded on the GPU, and indexed against a background model fitted "
+    "to that file alone. Run constants are calibrated once, on the first file. "
+    "Writes a DuckDB database only. With several devices or --workers-per-gpu, "
+    "each worker takes every n-th file and the parts are merged.",
+)
+@click.option(
+    "--radial-noise/--no-radial-noise",
+    default=True,
+    show_default=True,
+    help="With --batch: model each frame's background with its own radial "
+    "profile and the file's per-pixel response, read variance and neighbour "
+    "correlations, or keep the file's frozen per-pixel model with the local "
+    "annulus correction.",
+)
 def main(
     list_file: str,
     geometry_file: str,
@@ -456,6 +555,8 @@ def main(
     cell_calibrate: bool,
     cell_calibrate_after: int,
     accelerated_calibration: bool,
+    batch: bool,
+    radial_noise: bool,
 ) -> None:
     """Find peaks, index, and integrate every frame of a CrystFEL list file.
 
@@ -515,6 +616,9 @@ def main(
     integrate_cfg = IntegrateConfig(
         aperture=aperture, shell_disk=shell_disk, radii=radii
     )
+    if batch:
+        _run_batch(device_list, opts, refine_cfg, integrate_cfg, max_lattices)
+        return
     if several:
         _run_multi_gpu(device_list, opts, refine_cfg, integrate_cfg)
         return
