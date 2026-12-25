@@ -74,10 +74,10 @@ def _box_sum_pool(xb: Tensor, radius: int) -> Tensor:
 
 @torch.no_grad()
 def _box_sum(x: Tensor, radius: int) -> Tensor:
-    # (2r+1)^2 box sum with zero-pad edges, as two 1D ones-convolutions
+    # (2r+1)^2 box sum of x (..., H, W) with zero-pad edges, as two 1D ones-convolutions
     if radius < 1:
         return x.clone()
-    xb = x.view(1, 1, *x.shape) if x.ndim == 2 else x.unsqueeze(1)
+    xb = x.reshape(-1, 1, *x.shape[-2:])
     if x.is_cuda:
         return _box_sum_pool(xb, radius).reshape(x.shape)
     kr, kc = _box_kernels(radius, x.device, x.dtype)
@@ -158,9 +158,7 @@ def matched_filter_z(
 def matched_filter_z_stack(
     z: Tensor, kernel: Tensor, mask: Tensor, den: Optional[Tensor] = None
 ) -> Tensor:
-    # matched_filter_z of a (B, H, W) stack as two depthwise (grouped) 1D
-    # convolutions, the frames as channels: 5-9x faster on a GPU than a
-    # single-channel convolution per frame
+    # matched_filter_z of a (B, H, W) stack as grouped 1D convolutions, 5-9x faster on GPU
     u = (kernel / kernel.norm().clamp_min(1e-12)).to(z)
     uhat = _separable_1d(u)
     n = uhat.numel()

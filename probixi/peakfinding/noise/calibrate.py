@@ -226,9 +226,7 @@ def calibrate_noise(
 def _calibrate_per_frame(
     noise_model, frames, subsample: int, em_iters: int, robust_z: float, rng_seed: int
 ) -> CalibrationResult:
-    # A per-frame model has nothing to blend: its pixel view holds each frame's
-    # own mean and variance once observed. Fit the variance scale on the background
-    # z of the seed frames and the peak mixture on the scaled z, as calibrate_noise.
+    # nothing to blend: the variance scale on the seed frames' background z, then the mixture
     mask = noise_model.valid_mask
     valid_idx = torch.nonzero(mask.flatten(), as_tuple=False).squeeze(1)
     if valid_idx.numel() == 0:
@@ -261,6 +259,33 @@ def _calibrate_per_frame(
 
 
 @torch.no_grad()
+def binned_line(
+    level: Tensor, var: Tensor, n_bins: int = 24, min_bin_pixels: int = 500
+):
+    # var = a + b level through quantile-bin medians: (a, b, xs, ys), None below 2 bins
+    edges = torch.unique(
+        torch.quantile(
+            level,
+            torch.linspace(0, 1, n_bins + 1, dtype=level.dtype, device=level.device),
+        )
+    )
+    xs, ys = [], []
+    for i in range(len(edges) - 1):
+        lo, hi = edges[i], edges[i + 1]
+        last = i == len(edges) - 2
+        sel = (level >= lo) & (level <= hi if last else level < hi)
+        if int(sel.sum()) < min_bin_pixels:
+            continue
+        xs.append(level[sel].median())
+        ys.append(var[sel].median())
+    if len(xs) < 2:
+        return None
+    x, y = torch.stack(xs), torch.stack(ys)
+    A = torch.stack([torch.ones_like(x), x], dim=1)
+    a, b = torch.linalg.lstsq(A, y.unsqueeze(1)).solution.squeeze(1).tolist()
+    return a, b, x, y
+
+
 def fit_photon_transfer(
     noise_model,
     *,
@@ -297,26 +322,9 @@ def fit_photon_transfer(
     mean = pred["mean"][mask].flatten()
     var = pred["var"][mask].clamp_min(1e-12).flatten()
 
-    edges = torch.unique(
-        torch.quantile(
-            mean, torch.linspace(0, 1, n_bins + 1, dtype=mean.dtype, device=mean.device)
-        )
-    )
-    xs, ys = [], []
-    for i in range(len(edges) - 1):
-        lo, hi = edges[i], edges[i + 1]
-        last = i == len(edges) - 2
-        sel = (mean >= lo) & (mean <= hi if last else mean < hi)
-        if int(sel.sum()) < min_bin_pixels:
-            continue
-        xs.append(mean[sel].median())
-        ys.append(var[sel].median())
-
-    if len(xs) >= 2:
-        x = torch.stack(xs)
-        y = torch.stack(ys)
-        A = torch.stack([torch.ones_like(x), x], dim=1)
-        a, b = torch.linalg.lstsq(A, y.unsqueeze(1)).solution.squeeze(1).tolist()
+    line = binned_line(mean, var, n_bins, min_bin_pixels)
+    if line is not None:
+        a, b, x, y = line
         if a < 0.0 or b <= 0.0:
             a, b = 0.0, float((y / x.clamp_min(1e-12)).median())
     else:

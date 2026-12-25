@@ -1,34 +1,3 @@
-"""Triton kernels of the frame_background step (probixi/steps/frame_background).
-
-One call is a few passes, nothing read back to the host:
-
-1. ``ring_sums`` (MODE 0): per frame and ring, ``sum x keep`` and ``sum s keep``;
-   ``ring_update`` (MODE 0) turns them into the seed profile.
-2. per Fisher step, ``ring_sums`` (MODE 1): ``sum wgt s (x - mean) / var`` and
-   ``sum wgt s s / var`` under the current profile; ``ring_update`` (MODE 1)
-   adds the step.
-3. ``ring_final``: one program per frame: the level and the profile with the
-   reference shape on the rings that are not good.
-4. per chunk of frames: ``pixels`` (the prior into ``mean``, ``var``, the
-   clipped masked residual into scratch, the photon sum per block),
-   ``vertical`` (the residual's sums down the rows over the outer and the
-   inner box) and ``horizontal`` (the sums of those along the columns, the
-   annulus mean, ``mean += weight ell``). The annulus count comes from the same
-   two passes over the mask (``vertical``, then ``horizontal`` with ``COUNT``).
-5. ``finish``: one program per frame: photons and sigma.
-
-Ring sums use atomics: each program first adds up the runs of equal ring ids
-in its block of pixels (a segmented scan), then adds one value per run, so a
-ring that crosses the block costs one atomic, not one per pixel.
-
-Every per-pixel term is formed with the reference's operations in its order,
-launched with ``enable_fp_fusion=False`` and with IEEE division and square
-root in float32 (``div_rn``, ``sqrt_rn``), so only the order of the sums
-differs from the reference. Float64 scalars (gain and the two constants) come
-as float32 pairs ``hi + lo``, since Triton passes Python floats as float32.
-Offsets are int64.
-"""
-
 from __future__ import annotations
 
 import triton
@@ -85,10 +54,26 @@ def _seg(u1, v1, f1, u2, v2, f2):
 
 @triton.jit
 def ring_sums(
-    X, S, READ, CAP, BINS, VALID, PROF, OUT,
-    P, NB, BLOCKS, F0,
-    G_HI, G_LO, K_HI, K_LO,
-    MODE: tl.constexpr, F64: tl.constexpr, AGG: tl.constexpr, BLOCK: tl.constexpr,
+    X,
+    S,
+    READ,
+    CAP,
+    BINS,
+    VALID,
+    PROF,
+    OUT,
+    P,
+    NB,
+    BLOCKS,
+    F0,
+    G_HI,
+    G_LO,
+    K_HI,
+    K_LO,
+    MODE: tl.constexpr,
+    F64: tl.constexpr,
+    AGG: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     f = F0 + pid // BLOCKS
@@ -136,8 +121,13 @@ def ring_sums(
 
 @triton.jit
 def ring_update(
-    SUMS, PROF, NB, TOTAL,
-    MODE: tl.constexpr, F64: tl.constexpr, BLOCK: tl.constexpr,
+    SUMS,
+    PROF,
+    NB,
+    TOTAL,
+    MODE: tl.constexpr,
+    F64: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     m = i < TOTAL
@@ -148,14 +138,23 @@ def ring_update(
     if MODE == 0:
         prof = _div(a, _cmin(c, 1e-12), F64)
     else:
-        prof = tl.load(PROF + i, mask=m, other=0.0) + tl.where(c > 0, _div(a, _cmin(c, 1e-30), F64), 0.0)
+        prof = tl.load(PROF + i, mask=m, other=0.0) + tl.where(
+            c > 0, _div(a, _cmin(c, 1e-30), F64), 0.0
+        )
     tl.store(PROF + i, prof, mask=m)
 
 
 @triton.jit
 def ring_final(
-    PROF, RINFO, GOOD, REF, PROFILE, LEVEL, NB,
-    F64: tl.constexpr, RB: tl.constexpr,
+    PROF,
+    RINFO,
+    GOOD,
+    REF,
+    PROFILE,
+    LEVEL,
+    NB,
+    F64: tl.constexpr,
+    RB: tl.constexpr,
 ):
     f = tl.program_id(0).to(tl.int64)
     num = tl.zeros((RB,), dtype=PROF.dtype.element_ty)
@@ -164,7 +163,9 @@ def ring_final(
         j = c + tl.arange(0, RB)
         m = j < NB
         pr = tl.load(PROF + f * NB + j, mask=m, other=0.0)
-        info = tl.load(RINFO + j, mask=m, other=0.0) * tl.load(GOOD + j, mask=m, other=0).to(pr.dtype)
+        info = tl.load(RINFO + j, mask=m, other=0.0) * tl.load(
+            GOOD + j, mask=m, other=0
+        ).to(pr.dtype)
         ref = tl.load(REF + j, mask=m, other=0.0)
         num += pr * info
         den += ref * info
@@ -181,10 +182,26 @@ def ring_final(
 
 @triton.jit
 def pixels(
-    X, S, READ, BINS, VALID, PROFILE, MEAN, VAR, CLIP, PART,
-    P, NB, BLOCKS, F0,
-    G_HI, G_LO, C_HI, C_LO,
-    F64: tl.constexpr, BLOCK: tl.constexpr,
+    X,
+    S,
+    READ,
+    BINS,
+    VALID,
+    PROFILE,
+    MEAN,
+    VAR,
+    CLIP,
+    PART,
+    P,
+    NB,
+    BLOCKS,
+    F0,
+    G_HI,
+    G_LO,
+    C_HI,
+    C_LO,
+    F64: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     fl = pid // BLOCKS
@@ -214,8 +231,18 @@ def pixels(
 
 @triton.jit
 def vertical(
-    SRC, VO, VI, H, W, TILES_W, TILES, RO, RI, R,
-    BH: tl.constexpr, BW: tl.constexpr,
+    SRC,
+    VO,
+    VI,
+    H,
+    W,
+    TILES_W,
+    TILES,
+    RO,
+    RI,
+    R,
+    BH: tl.constexpr,
+    BW: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     base = (pid // TILES) * H * W
@@ -227,7 +254,9 @@ def vertical(
     si = tl.zeros((BH, BW), dtype=VO.dtype.element_ty)
     for d in range(-R, R + 1):
         rr = rows + d
-        v = tl.load(SRC + base + rr * W + cols, mask=inside & (rr >= 0) & (rr < H), other=0.0)
+        v = tl.load(
+            SRC + base + rr * W + cols, mask=inside & (rr >= 0) & (rr < H), other=0.0
+        )
         so += tl.where((d >= -RO) & (d <= RO), v, 0.0)
         si += tl.where((d >= -RI) & (d <= RI), v, 0.0)
     at = base + rows * W + cols
@@ -237,8 +266,23 @@ def vertical(
 
 @triton.jit
 def horizontal(
-    VO, VI, COUNT, MEAN, WEIGHT, H, W, TILES_W, TILES, F0, RO, RI, R,
-    TO_COUNT: tl.constexpr, F64: tl.constexpr, BH: tl.constexpr, BW: tl.constexpr,
+    VO,
+    VI,
+    COUNT,
+    MEAN,
+    WEIGHT,
+    H,
+    W,
+    TILES_W,
+    TILES,
+    F0,
+    RO,
+    RI,
+    R,
+    TO_COUNT: tl.constexpr,
+    F64: tl.constexpr,
+    BH: tl.constexpr,
+    BW: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     fl = pid // TILES
@@ -269,8 +313,15 @@ def horizontal(
 
 @triton.jit
 def finish(
-    PART, LEVEL, SIGMA, BLOCKS, G_HI, G_LO,
-    HAS_GAIN: tl.constexpr, F64: tl.constexpr, RB: tl.constexpr,
+    PART,
+    LEVEL,
+    SIGMA,
+    BLOCKS,
+    G_HI,
+    G_LO,
+    HAS_GAIN: tl.constexpr,
+    F64: tl.constexpr,
+    RB: tl.constexpr,
 ):
     f = tl.program_id(0).to(tl.int64)
     acc = tl.zeros((RB,), dtype=LEVEL.dtype.element_ty)
@@ -280,7 +331,9 @@ def finish(
     if HAS_GAIN:
         level = tl.load(LEVEL + f)
         photons = _div(tl.sum(acc, 0), _scalar(G_HI, G_LO, F64), F64)
-        sigma = tl.where(photons > 0, _div(level, _sqrt(_cmin(photons, 1e-30), F64), F64), 0.0)
+        sigma = tl.where(
+            photons > 0, _div(level, _sqrt(_cmin(photons, 1e-30), F64), F64), 0.0
+        )
     else:
         sigma = tl.full([], 0.0, LEVEL.dtype.element_ty)  # no photons without a gain
     tl.store(SIGMA + f, sigma)
@@ -322,7 +375,7 @@ def run_frame_background(
     local_inner: int,
     local_outer: int,
 ):
-    """Run the per-frame radial background model on CUDA via Triton."""
+    # radial_frame._run_frame_background on CUDA; per-pixel terms in the reference's order
     import torch
 
     dtype, dev = x.dtype, x.device
@@ -340,6 +393,7 @@ def run_frame_background(
 
     cdiv = triton.cdiv
     f64 = dtype == torch.float64
+    # no FMA fusion, IEEE div and sqrt: only the order of the sums differs from torch
     opts = dict(num_warps=4, enable_fp_fusion=False)
     g_hi, g_lo = _pair(G)
     k_hi, k_lo = _pair(huber_k)
@@ -348,7 +402,9 @@ def run_frame_background(
     R = max(ro, ri)
     with torch.cuda.device(dev):
         x = x.contiguous()
-        s, read, cap, weight = (t.to(dtype).contiguous() for t in (s, read, cap, weight))
+        s, read, cap, weight = (
+            t.to(dtype).contiguous() for t in (s, read, cap, weight)
+        )
         bins = bins.to(torch.int64).contiguous()
         valid = valid_mask.reshape(-1).contiguous().view(torch.uint8)
         good8 = good.to(torch.bool).contiguous().view(torch.uint8)
@@ -364,8 +420,27 @@ def run_frame_background(
                 for f0 in range(0, B, per):
                     n = min(per, B - f0)
                     ring_sums[(n * blocks,)](
-                        x, s, read, cap, bins, valid, prof, sums, P, NB, blocks, f0,
-                        g_hi, g_lo, k_hi, k_lo, MODE=mode, F64=f64, AGG=True, BLOCK=_BLOCK, **opts,
+                        x,
+                        s,
+                        read,
+                        cap,
+                        bins,
+                        valid,
+                        prof,
+                        sums,
+                        P,
+                        NB,
+                        blocks,
+                        f0,
+                        g_hi,
+                        g_lo,
+                        k_hi,
+                        k_lo,
+                        MODE=mode,
+                        F64=f64,
+                        AGG=True,
+                        BLOCK=_BLOCK,
+                        **opts,
                     )
             total = B * NB
             if total:
@@ -373,7 +448,9 @@ def run_frame_background(
                     sums, prof, NB, total, MODE=mode, F64=f64, BLOCK=_BLOCK, **opts
                 )
 
-        ring_final[(B,)](prof, rinfo, good8, ref, profile, level, NB, F64=f64, RB=_RB, **opts)
+        ring_final[(B,)](
+            prof, rinfo, good8, ref, profile, level, NB, F64=f64, RB=_RB, **opts
+        )
 
         part = torch.zeros((B, max(blocks, 1)), dtype=dtype, device=dev)
         if P:
@@ -386,8 +463,22 @@ def run_frame_background(
             box = dict(BH=_BH, BW=_BW, **opts)
             vertical[(tiles,)](m, vo, vi, H, W, tiles_w, tiles, ro, ri, R, **box)
             horizontal[(tiles,)](
-                vo, vi, count, count, count, H, W, tiles_w, tiles, 0, ro, ri, R,
-                TO_COUNT=True, F64=f64, **box,
+                vo,
+                vi,
+                count,
+                count,
+                count,
+                H,
+                W,
+                tiles_w,
+                tiles,
+                0,
+                ro,
+                ri,
+                R,
+                TO_COUNT=True,
+                F64=f64,
+                **box,
             )
             per = min(
                 _frames_per_launch(P, _WORK),
@@ -401,14 +492,60 @@ def run_frame_background(
             for f0 in range(0, B, per):
                 n = min(per, B - f0)
                 pixels[(n * blocks,)](
-                    x, s, read, bins, valid, profile, mean, var, clip, part, P, NB, blocks, f0,
-                    g_hi, g_lo, c_hi, c_lo, F64=f64, BLOCK=_BLOCK, **opts,
+                    x,
+                    s,
+                    read,
+                    bins,
+                    valid,
+                    profile,
+                    mean,
+                    var,
+                    clip,
+                    part,
+                    P,
+                    NB,
+                    blocks,
+                    f0,
+                    g_hi,
+                    g_lo,
+                    c_hi,
+                    c_lo,
+                    F64=f64,
+                    BLOCK=_BLOCK,
+                    **opts,
                 )
-                vertical[(n * tiles,)](clip, vo, vi, H, W, tiles_w, tiles, ro, ri, R, **box)
+                vertical[(n * tiles,)](
+                    clip, vo, vi, H, W, tiles_w, tiles, ro, ri, R, **box
+                )
                 horizontal[(n * tiles,)](
-                    vo, vi, count, mean, weight, H, W, tiles_w, tiles, f0, ro, ri, R,
-                    TO_COUNT=False, F64=f64, **box,
+                    vo,
+                    vi,
+                    count,
+                    mean,
+                    weight,
+                    H,
+                    W,
+                    tiles_w,
+                    tiles,
+                    f0,
+                    ro,
+                    ri,
+                    R,
+                    TO_COUNT=False,
+                    F64=f64,
+                    **box,
                 )
 
-        finish[(B,)](part, level, sigma, part.shape[1], g_hi, g_lo, HAS_GAIN=G > 0, F64=f64, RB=_RB, **opts)
+        finish[(B,)](
+            part,
+            level,
+            sigma,
+            part.shape[1],
+            g_hi,
+            g_lo,
+            HAS_GAIN=G > 0,
+            F64=f64,
+            RB=_RB,
+            **opts,
+        )
     return mean, var, profile, level, sigma

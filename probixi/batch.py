@@ -1,25 +1,3 @@
-"""Process a run file by file, with one background model per file.
-
-A file is a batch. :class:`~probixi.io.fetch.FilePool` pulls whole files into a
-RAM buffer ahead of the GPU; each file is copied to the GPU as a
-:class:`~probixi.io.device_file.DeviceFile` and its frames decode there in any
-order and any number of times. Two passes run over a file:
-
-1. :func:`fit_batch` resets the noise model and feeds it every frame of the
-   file, each clipped from above against a robust reference taken from a spread
-   subset of the file's frames, so Bragg peaks stay out of the statistics. Blank
-   shots are left out.
-2. The model is frozen and the existing stream finds, indexes and integrates
-   every frame of the file against it (``update_noise=False``).
-
-No frame is processed against statistics of frames outside its own file, and no
-result depends on the order files arrive in. Run constants (blend weights,
-variance scale, peak mixture, detection threshold, integration radii, beam stop,
-cell and camera length) are calibrated once, on the first file to arrive, with
-the same calibration as the streaming pipeline but frames served from memory;
-they stay fixed for the rest of the run.
-"""
-
 from __future__ import annotations
 
 import math
@@ -33,6 +11,7 @@ import torch
 
 from .io.device_file import DeviceFile
 from .io.fetch import FilePool
+from .io.frames import _index_runs
 from .kernels import select
 from .peakfinding.noise.model import ROBUST_K, NoiseModel, value_ok
 from .peakfinding.noise.radial_frame import FrameRadialNoise, RadialFit, RadialScale
@@ -40,28 +19,19 @@ from .probixi import Probixi
 
 __all__ = ["BatchProbixi", "fit_batch", "run_batches", "run_parallel", "BatchFit"]
 
-#: frames, spread over the file, whose trimmed statistics set the clip ceiling
+# Frames spread over a file whose trimmed statistics give its reference and clip
 REFERENCE_FRAMES = 64
-#: largest values per pixel left out of the reference (Bragg peaks are rare per pixel)
+# Share of each pixel's largest reference values left out (Bragg peaks)
 REFERENCE_TRIM = 0.05
-#: a frame below this fraction of the reference level is a blank shot
-BLANK_FRACTION = 0.1
-#: a frame below this fraction of the reference level (over the values read) saw
-#: no X-rays, no FEL pulse: a dark frame, on which the read variance is measured
-DARK_FRACTION = 1e-3
-#: frames decoded per GPU call
+# Below this fraction of the reference level a frame is blank; below DARK_FRACTION, dark
+BLANK_FRACTION, DARK_FRACTION = 0.1, 1e-3
+# Frames decoded per GPU call
 DECODE_BATCH = 16
 
 
 @dataclass
 class BatchFit:
-    """What :func:`fit_batch` used: frames folded in, blanks left out, seconds.
-
-    ``ceiling`` is the clip from the trimmed reference, ``blank`` the frames
-    left out and ``dark`` those of them without X-rays; ``radial`` is the
-    per-frame radial model's fit, when there is one.
-    """
-
+    # what fit_batch used: frames folded in, blank and dark frames, the clip, the radial fit
     n_frames: int
     n_used: int
     n_blank: int
@@ -84,10 +54,7 @@ def clean(
     dtype: torch.dtype,
     fill: Optional[torch.Tensor] = None,
 ) -> Cleaned:
-    """Frames as decoded, cleaned at load: a pixel that fails the geometry's
-    value flags, or is not finite, is missing in that frame and takes ``fill``
-    (the file's reference level, ``noise.frame_fill``). Before the noise model
-    exists the frames are only converted."""
+    # a value failing the geometry's flags or not finite is missing and takes `fill`
     if noise is None:
         frames = frames.to(dtype)
         return Cleaned(frames, torch.ones_like(frames, dtype=torch.bool))
@@ -115,23 +82,7 @@ def fit_batch(
     dtype: torch.dtype = torch.float32,
     views: bool = True,
 ) -> BatchFit:
-    """Fit ``noise`` on every frame of one file (pass 1).
-
-    ``views`` also folds every frame into the noise model's pixel, radial and
-    panel views, which calibration reads; the per-frame radial model itself
-    does not need them, so files after the calibration file skip it.
-
-    The reference is the mean and spread of ``REFERENCE_FRAMES`` frames spread
-    over the file after leaving out each pixel's largest ``REFERENCE_TRIM`` of
-    values; each frame is clipped at ``mean + ROBUST_K * spread`` before it
-    updates the model. The spread is floored at ``sqrt(max(mean, 1))``, the
-    Poisson spread for a photon-counting detector, so a pixel that read the same
-    count in the whole reference is not pinned to it.
-
-    Frames are cleaned at load (:func:`clean`): a missing value is left out of
-    the reference, whose mean is then each pixel's fill (``noise.frame_fill``)
-    in every frame read after it.
-    """
+    # pass 1: the trimmed reference, then the model; views also feeds the running views
     t0 = time.perf_counter()
     n = source.n_frames
     mask = noise.valid_mask
@@ -150,7 +101,11 @@ def fit_batch(
     kept = torch.where(ok, ref, 0.0)
     if len(picks) > 1:
         # each pixel's largest values out: a top-k is far cheaper than a sort
-        top = torch.where(ok, ref, -torch.inf).topk(min(drop, len(picks) - 1), dim=0).values
+        top = (
+            torch.where(ok, ref, -torch.inf)
+            .topk(min(drop, len(picks) - 1), dim=0)
+            .values
+        )
         real = torch.isfinite(top)
         top = torch.where(real, top, 0.0)
         n_keep = n_ok - real.sum(0)
@@ -164,7 +119,9 @@ def fit_batch(
     centre = total / keep
     spread = torch.where(
         n_keep > 1,
-        ((squares - keep * centre * centre) / (keep - 1.0).clamp_min(1.0)).clamp_min(0.0).sqrt(),
+        ((squares - keep * centre * centre) / (keep - 1.0).clamp_min(1.0))
+        .clamp_min(0.0)
+        .sqrt(),
         0.0,
     )
     ceiling = centre + ROBUST_K * torch.maximum(spread, centre.clamp_min(1.0).sqrt())
@@ -178,12 +135,16 @@ def fit_batch(
     used, blank, dark = 0, [], []
     try:
         for s in range(0, n, DECODE_BATCH):
-            cleaned = clean(noise, source.decode(range(s, min(s + DECODE_BATCH, n))), dtype, centre)
+            cleaned = clean(
+                noise, source.decode(range(s, min(s + DECODE_BATCH, n))), dtype, centre
+            )
             frames = cleaned.frames
             levels = _levels(frames, mask).tolist()
             # the dark test over the values read: a missing value takes the reference level
             n_read = _levels(cleaned.ok.to(frames.dtype), mask).clamp_min(1e-12)
-            dark_levels = (_levels(torch.where(cleaned.ok, frames, 0.0), mask) / n_read).tolist()
+            dark_levels = (
+                _levels(torch.where(cleaned.ok, frames, 0.0), mask) / n_read
+            ).tolist()
             del cleaned
             clipped = torch.minimum(frames, ceiling) if views else frames
             for j, (frame, lv, dl) in enumerate(zip(clipped, levels, dark_levels)):
@@ -218,23 +179,27 @@ def fit_batch(
 
 
 class BatchProbixi(Probixi):
-    """:class:`Probixi` whose frame reads come from the file in memory.
+    """:class:`Probixi` that processes a run file by file (``probixi --batch``).
 
-    Calibration samples and reads frames through ``_sample_frame_indices`` and
-    ``_frames_at``; here both stay inside the current file, which is on the GPU,
-    and ``fit_noise`` refits the batch model of that file instead of folding
-    frames into a running model.
+    Each file is read into memory, decoded on the device, and indexed against a
+    background model fitted to that file alone; run constants are calibrated
+    once, on the first file (docs/overview/peakfinding.md, "Batch mode").
+
+    Parameters
+    ----------
+    radial_noise : bool, default True
+        Model each frame's background as its own ring profile over the file's
+        per-pixel response and noise, or keep the file's frozen per-pixel model.
+    *args, **kwargs
+        As :class:`Probixi`.
     """
 
     _current: Optional[DeviceFile] = None
     _globals: list = []
     _local: dict = {}
-    #: model the radial background per frame (FrameRadialNoise); False keeps the
-    #: file's frozen per-pixel model with the local annulus correction only
     radial_noise: bool = True
 
     def __init__(self, *args, radial_noise: bool = True, **kwargs):
-        # a constructor argument, so the workers of run_parallel take it from their kwargs
         self.radial_noise = radial_noise
         super().__init__(*args, **kwargs)
 
@@ -254,7 +219,7 @@ class BatchProbixi(Probixi):
         return result
 
     def use_file(self, source: DeviceFile, indices: list[int]) -> None:
-        """Serve frames from ``source``, whose frame ``k`` is run frame ``indices[k]``."""
+        # serve frames from source, whose frame k is run frame indices[k]
         self._current, self._globals = source, list(indices)
         self._local = {g: k for k, g in enumerate(self._globals)}
 
@@ -271,7 +236,9 @@ class BatchProbixi(Probixi):
                 "batch mode reads frames of the current file only"
             ) from None
         for s in range(0, len(idx), DECODE_BATCH):
-            yield from self._prepared(*self._clean(self._current.decode(idx[s : s + DECODE_BATCH])))
+            yield from self._prepared(
+                *self._clean(self._current.decode(idx[s : s + DECODE_BATCH]))
+            )
 
     def fit_noise(self, frames) -> "BatchProbixi":
         self.batch_fit = fit_batch(self.noise, self._current, self.dtype)
@@ -280,20 +247,22 @@ class BatchProbixi(Probixi):
     def file_frames(
         self, lo: int = 0, hi: Optional[int] = None
     ) -> Iterator[torch.Tensor]:
-        """Frames ``lo:hi`` of the current file, decoded on the device."""
+        # frames lo:hi of the current file, decoded on the device
         hi = self._current.n_frames if hi is None else hi
         for s in range(lo, hi, DECODE_BATCH):
-            yield from self._prepared(*self._clean(self._current.decode(range(s, min(s + DECODE_BATCH, hi)))))
+            yield from self._prepared(
+                *self._clean(self._current.decode(range(s, min(s + DECODE_BATCH, hi))))
+            )
 
     def _clean(self, frames: torch.Tensor) -> Cleaned:
         # the data cleaning step at load, with the current file's fill
         noise = self._noise
-        return clean(noise, frames, self.dtype, noise.frame_fill if noise is not None else None)
+        return clean(
+            noise, frames, self.dtype, noise.frame_fill if noise is not None else None
+        )
 
     def _prepared(self, frames: torch.Tensor, ok: Optional[torch.Tensor] = None):
-        # the stack's frames, their per-frame noise models fitted together; each
-        # frame's mask from the cleaning step goes with it to peak extraction and
-        # integration (NoiseModel.clean)
+        # fit the stack's frame models together; each frame keeps its mask from loading
         views = frames.unbind(0)
         if ok is not None and self._noise is not None:
             self._noise.remember_cleaned(views, ok.unbind(0))
@@ -307,10 +276,9 @@ class BatchProbixi(Probixi):
 def _runs(indices: list[int]) -> list[tuple[int, int, int]]:
     # (local start, local end, run start) of each stretch of consecutive run frames
     runs, lo = [], 0
-    for k in range(1, len(indices) + 1):
-        if k == len(indices) or indices[k] != indices[k - 1] + 1:
-            runs.append((lo, k, indices[lo]))
-            lo = k
+    for a, b in _index_runs(indices):
+        runs.append((lo, lo + b - a, a))
+        lo += b - a
     return runs
 
 
@@ -351,25 +319,49 @@ def run_batches(
     on_calibrated: Optional[Callable[[BatchProbixi], None]] = None,
     log=print,
 ) -> RunStats:
-    """Process ``files`` of ``probixi``'s run into ``output`` (a DuckDB database).
+    """Process a run file by file into a DuckDB database.
 
-    Run constants are calibrated first, on ``calibration_file`` (the run's first
-    file by default) with torch seeded by ``calibration_seed``, so every worker
-    of a run calibrates identically. Then every file is fitted (pass 1) and
-    processed (pass 2) on its own model, in the order the files arrive.
+    Run constants are calibrated once, on ``calibration_file`` with torch seeded
+    by ``calibration_seed``, so every worker of a run calibrates identically.
+    Each file is then fitted (its background model) and processed against that
+    model, in the order the files arrive.
 
     Parameters
     ----------
+    probixi : BatchProbixi
+        Built from the run's list, geometry and cell.
+    output : str
+        DuckDB database to write.
     files : list of str, optional
         The run's files this call processes; all of them by default.
+    calibration_file : str, optional
+        File the run constants are calibrated on; the run's first by default.
     part : bool
         Write a part for :func:`probixi.tools.multigpu.merge_dbs`: no model-variance
         or error-model fit, and no rows for frames this call does not process.
+    rank : int
+        Worker number written to the database.
+    geometry_file : str, optional
+        Geometry recorded in the database.
+    budget : int, optional
+        Bytes of RAM for files read ahead; a share of the node's by default.
+    batch_size, n_seed, enrich_alpha, target_noise_peaks
+        As the CLI's ``--batch-size``, ``--seed-frames``, ``--enrich-alpha`` (with
+        ``--enrich-gate``) and ``--target-noise-peaks``.
+    calibration_seed : int
+        Torch seed of the calibration.
     calibration_state : str, optional
-        A :func:`save_calibration` file to take the run constants from instead
+        File of :func:`save_calibration` to take the run constants from instead
         of calibrating.
     on_calibrated : callable, optional
         Called with ``probixi`` once it is calibrated, before the first file.
+    log : callable
+        Receives one line after calibration and one row per file.
+
+    Returns
+    -------
+    RunStats
+        Per-file counts and timings, calibration and total seconds.
     """
     from .io.db import DuckDBOffloader
 
@@ -467,37 +459,28 @@ def run_batches(
                 **counts,
                 blank=fit.n_blank,
                 dark=len(fit.dark),
-                level_cv=round(fit.radial.level_cv, 3) if fit.radial else None,
-                gain=round(fit.radial.gain, 3) if fit.radial else None,
-                n_hot=fit.radial.n_hot if fit.radial else None,
-                rho=fit.radial.rho if fit.radial else None,
-                mf_scale=(
-                    [
-                        round(probixi.noise.mf_scale(k), 3)
-                        for k in probixi.finder._mf_kernels
-                    ]
-                    if fit.radial
-                    else None
-                ),
-                sharing=(round(fit.radial.sharing_factor, 3) if fit.radial else None),
-                local_w=(
-                    round(fit.radial.local_weight_median, 3) if fit.radial else None
-                ),
-                local_w_above_half=(
-                    round(fit.radial.local_weight_above_half, 3) if fit.radial else None
-                ),
-                table_empirical=(
-                    round(fit.radial.table_empirical, 4) if fit.radial else None
-                ),
-                var_inflation=(
-                    round(fit.radial.pixel_var_inflation, 3) if fit.radial else None
-                ),
                 read_s=round(image.seconds, 2),
                 prep_s=round(t_prep, 2),
                 pass1_s=round(t1 - t0 - t_prep, 2),
                 pass2_s=round(t2 - t1, 2),
                 mode=source.mode,
             )
+            if fit.radial is not None:
+                r = fit.radial
+                row.update(
+                    level_cv=round(r.level_cv, 3),
+                    gain=round(r.gain, 3),
+                    n_hot=r.n_hot,
+                    rho=r.rho,
+                    mf_scale=[
+                        round(probixi.noise.mf_scale(k), 3)
+                        for k in probixi.finder._mf_kernels
+                    ],
+                    sharing=round(r.sharing_factor, 3),
+                    local_w=round(r.local_weight_median, 3),
+                    local_w_above_half=round(r.local_weight_above_half, 3),
+                    var_inflation=round(r.pixel_var_inflation, 3),
+                )
             stats.files.append(row)
             log(row)
             source.close()
@@ -507,14 +490,12 @@ def run_batches(
     return stats
 
 
-#: members of a calibrated BatchProbixi that belong to the file in hand, not the run
+# Members of a calibrated BatchProbixi that belong to the file in hand, not the run
 _FILE_STATE = ("_current", "_globals", "_local")
 
 
 def save_calibration(probixi: BatchProbixi, path: str) -> None:
-    """Write ``probixi``'s calibrated run constants to ``path`` for
-    :func:`load_calibration` in another process."""
-    # the per-batch frame caches hold weak references to frames no longer in flight
+    # run constants for load_calibration in another process, without the frame caches
     noise = probixi._noise
     if isinstance(noise, FrameRadialNoise):
         noise._cache, noise._last = (), None
@@ -531,8 +512,7 @@ def save_calibration(probixi: BatchProbixi, path: str) -> None:
 
 
 def load_calibration(probixi: BatchProbixi, path: str) -> None:
-    """Take the run constants :func:`save_calibration` wrote to ``path``;
-    ``probixi`` is built from the same arguments as the calibrated one."""
+    # into a BatchProbixi built from the same arguments as the calibrated one
     state = torch.load(path, map_location=probixi.device, weights_only=False)
     vars(probixi).update(state)
 
@@ -591,16 +571,33 @@ def run_parallel(
     devices: Optional[list] = None,
     **run,
 ) -> dict:
-    """Run :func:`run_batches` in ``workers`` processes and merge their parts.
+    """Run :func:`run_batches` in several processes and merge their parts.
 
-    Every worker builds its own :class:`BatchProbixi` from ``probixi_kwargs``;
-    rank 0 calibrates on the run's first file and the others take its run
-    constants (:func:`save_calibration`). Each processes every ``workers``-th
-    file into a part; :func:`~probixi.tools.multigpu.merge_dbs` then joins the
-    parts and fits the model variance and error model on the whole run. The RAM
-    budget is split between the workers. ``devices`` assigns worker ``r`` the
-    device ``devices[r % len(devices)]``; without it every worker uses the device
-    in ``probixi_kwargs``.
+    Rank 0 calibrates on the run's first file and the others take its run
+    constants. Worker ``r`` processes every ``workers``-th file into a part;
+    :func:`~probixi.tools.multigpu.merge_dbs` joins the parts and fits the model
+    variance and error model on the whole run.
+
+    Parameters
+    ----------
+    output : str
+        DuckDB database to write.
+    workers : int
+        Worker processes.
+    probixi_kwargs : dict
+        Arguments every worker builds its :class:`BatchProbixi` from.
+    budget : int, optional
+        Bytes of RAM for files read ahead, split between the workers.
+    devices : list, optional
+        Worker ``r`` runs on ``devices[r % len(devices)]``; without it every
+        worker uses the device in ``probixi_kwargs``.
+    **run
+        Passed to :func:`run_batches`.
+
+    Returns
+    -------
+    dict
+        ``seconds``, ``merge_s``, ``indexed`` frames, and per-worker results.
     """
     import torch.multiprocessing as mp
 

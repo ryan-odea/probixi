@@ -400,9 +400,12 @@ class PeakFinder:
         return mean_eff, torch.maximum(var0, local_var)
 
     def variance_scale(self) -> float:
-        """Factor by which ``score()``'s ``var_eff`` exceeds the noise model's variance
-        (``noise.var_scale ** 2`` when calibrated, 1 otherwise)."""
-        return float(self.noise.var_scale) ** 2 if self.combination == "calibrated" else 1.0
+        # factor of score()'s var_eff over the noise model's variance: var_scale^2 if calibrated
+        return (
+            float(self.noise.var_scale) ** 2
+            if self.combination == "calibrated"
+            else 1.0
+        )
 
     @torch.no_grad()
     def _mf_scale_max(self, z: Tensor, mask: Tensor) -> Tensor:
@@ -500,10 +503,7 @@ class PeakFinder:
 
     @torch.no_grad()
     def prepare(self, frames: Tensor, views, means: Tensor, variances: Tensor) -> None:
-        """Matched-filter responses of a ``(B, H, W)`` stack at once, under a
-        per-frame noise model's ``means`` and ``variances``; :meth:`score` takes
-        each of ``views`` (the stack's frames, as they will be scored) from here.
-        One filter pass over a stack costs a quarter of one per frame."""
+        # matched-filter responses of a (B, H, W) stack under per-frame means and variances
         if not self.matched_filter:
             return
         pred = self._pred()

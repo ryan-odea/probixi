@@ -1,26 +1,3 @@
-"""Triton kernels of the batch fit's per-pixel pass (FrameRadialNoise.fit_radial).
-
-Each pass of the fit over a batch of frames is, per frame, the ring profile
-(the kernels ``ring_sums`` and ``ring_update`` of frame_background, with the fit
-mask as ``valid``) and then, per pixel, sums over the batch's frames:
-
-- ``fit_dev`` (last pass only, before the Bragg mask): ``d * fitmask`` per frame,
-  the deviance residual under the profile, which the Bragg test reads.
-- ``fit_sums``: one program per block of pixels, a loop over the frames. Per
-  pixel the mean ``s R(b)``, variance, deviance residual, Huber weight and
-  residual ``e``, then the seven sums of the Fisher step and the moments
-  (``num``, ``den``, ``w``, ``ee``, ``mu``, ``x``, ``xx``), added in float32 over
-  the batch's frames in order and stored (7, P). In the last pass the Bragg
-  pixels are weighted out, the lone hot values counted, and the maps the
-  spatial terms read are written: the residual clipped at ``CLIP_K`` sigma
-  (masked), and the correlation residual ``z`` with its mask (weight >= 1).
-
-Every per-pixel term is formed with the reference's operations in its order
-(``enable_fp_fusion=False``, IEEE division and square root), so only the order
-of the sums over the batch differs. A program owns its pixels: no atomics.
-Float32 only (the fit runs in float32).
-"""
-
 from __future__ import annotations
 
 import triton
@@ -31,8 +8,19 @@ from .frame_background import _cmin, _deviance
 
 @triton.jit
 def fit_dev(
-    X, S, READ, BINS, VALID, PROF, DMAP,
-    P, NB, BLOCKS, F0, G, K,
+    X,
+    S,
+    READ,
+    BINS,
+    VALID,
+    PROF,
+    DMAP,
+    P,
+    NB,
+    BLOCKS,
+    F0,
+    G,
+    K,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
@@ -52,9 +40,29 @@ def fit_dev(
 
 @triton.jit
 def fit_sums(
-    X, S, READ, BINS, VALID, MASK, PROF, BRAGG, SUMS, LONE, CLIP, Z, OK,  # SUMS (7, P), LONE (P,): float32
-    B, P, NB, G, K, HOT_K, CLIP_K, RHO_CLIP,
-    LAST: tl.constexpr, BLOCK: tl.constexpr,
+    X,
+    S,
+    READ,
+    BINS,
+    VALID,
+    MASK,
+    PROF,
+    BRAGG,
+    SUMS,
+    LONE,
+    CLIP,
+    Z,
+    OK,  # SUMS (7, P), LONE (P,): float32
+    B,
+    P,
+    NB,
+    G,
+    K,
+    HOT_K,
+    CLIP_K,
+    RHO_CLIP,
+    LAST: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
@@ -65,7 +73,16 @@ def fit_sums(
     b = tl.load(BINS + offs, mask=inside, other=-1)
     ok = inside & (b >= 0) & (b < NB)
     zero = tl.zeros((BLOCK,), dtype=tl.float32)
-    a_num, a_den, a_w, a_ee, a_mu, a_x, a_xx, lone = zero, zero, zero, zero, zero, zero, zero, zero
+    a_num, a_den, a_w, a_ee, a_mu, a_x, a_xx, lone = (
+        zero,
+        zero,
+        zero,
+        zero,
+        zero,
+        zero,
+        zero,
+        zero,
+    )
     if LAST:
         m = tl.load(MASK + offs, mask=inside, other=0).to(tl.float32)
     for f in range(0, B):
@@ -140,7 +157,7 @@ def run_fit_pass(
     local_of_fn,
     correlations_fn,
 ):
-    """Run one batch pass of ``FrameRadialNoise.fit_radial`` on CUDA via Triton."""
+    # radial_frame._run_fit_pass on CUDA; per-pixel terms in the reference's order
     import torch
 
     from . import frame_background as fk
@@ -163,6 +180,7 @@ def run_fit_pass(
     sums = torch.empty((7, P), dtype=dtype, device=dev)
     lone = torch.empty((P,), dtype=dtype, device=dev) if last else empty
     cdiv = triton.cdiv
+    # no FMA fusion, IEEE div and sqrt: only the order of the sums differs from torch
     opts = dict(num_warps=4, enable_fp_fusion=False)
     with torch.cuda.device(dev):
         x = x.contiguous()
@@ -179,18 +197,59 @@ def run_fit_pass(
                 for f0 in range(0, B, per):
                     n = min(per, B - f0)
                     fk.ring_sums[(n * blocks,)](
-                        x, s, read, cap, bins, valid8, profile, ring, P, NB, blocks, f0,
-                        G, 0.0, huber_k, 0.0, MODE=mode, F64=False, AGG=True, BLOCK=_BLOCK, **opts,
+                        x,
+                        s,
+                        read,
+                        cap,
+                        bins,
+                        valid8,
+                        profile,
+                        ring,
+                        P,
+                        NB,
+                        blocks,
+                        f0,
+                        G,
+                        0.0,
+                        huber_k,
+                        0.0,
+                        MODE=mode,
+                        F64=False,
+                        AGG=True,
+                        BLOCK=_BLOCK,
+                        **opts,
                     )
                 fk.ring_update[(cdiv(B * NB, _BLOCK),)](
-                    ring, profile, NB, B * NB, MODE=mode, F64=False, BLOCK=_BLOCK, **opts
+                    ring,
+                    profile,
+                    NB,
+                    B * NB,
+                    MODE=mode,
+                    F64=False,
+                    BLOCK=_BLOCK,
+                    **opts,
                 )
 
         consts = (B, P, NB, G, huber_k, hot_k, clip_k, rho_clip)
         if not last:
             fit_sums[(blocks,)](
-                x, s, read, bins, valid8, mask8, profile, mask8, sums, sums, x, x, x,
-                *consts, LAST=False, BLOCK=_BLOCK, **opts,
+                x,
+                s,
+                read,
+                bins,
+                valid8,
+                mask8,
+                profile,
+                mask8,
+                sums,
+                sums,
+                x,
+                x,
+                x,
+                *consts,
+                LAST=False,
+                BLOCK=_BLOCK,
+                **opts,
             )
             return profile, sums, empty, empty, empty
 
@@ -198,18 +257,56 @@ def run_fit_pass(
         for f0 in range(0, B, per):
             n = min(per, B - f0)
             fit_dev[(n * blocks,)](
-                x, s, read, bins, valid8, profile, d3, P, NB, blocks, f0, G, huber_k,
-                BLOCK=_BLOCK, **opts,
+                x,
+                s,
+                read,
+                bins,
+                valid8,
+                profile,
+                d3,
+                P,
+                NB,
+                blocks,
+                f0,
+                G,
+                huber_k,
+                BLOCK=_BLOCK,
+                **opts,
             )
-        bragg = bragg_mask_fn(d3.view(B, H, W), valid_mask.to(dtype), bragg_k, bragg_neighbour_k)
+        bragg = bragg_mask_fn(
+            d3.view(B, H, W), valid_mask.to(dtype), bragg_k, bragg_neighbour_k
+        )
         del d3
         clipped, z = torch.empty_like(x), torch.empty_like(x)
         ok = torch.empty((B, P), dtype=torch.int8, device=dev)
         fit_sums[(blocks,)](
-            x, s, read, bins, valid8, mask8, profile, bragg.contiguous().view(torch.uint8),
-            sums, lone, clipped, z, ok, *consts, LAST=True, BLOCK=_BLOCK, **opts,
+            x,
+            s,
+            read,
+            bins,
+            valid8,
+            mask8,
+            profile,
+            bragg.contiguous().view(torch.uint8),
+            sums,
+            lone,
+            clipped,
+            z,
+            ok,
+            *consts,
+            LAST=True,
+            BLOCK=_BLOCK,
+            **opts,
         )
-        ell, ell_var = local_of_fn(clipped.view(B, H, W), valid_mask.to(dtype), local_inner, local_outer)
-        local = torch.stack([ell.flatten(1).sum(0), (ell * ell).flatten(1).sum(0), ell_var.flatten(1).sum(0)])
+        ell, ell_var = local_of_fn(
+            clipped.view(B, H, W), valid_mask.to(dtype), local_inner, local_outer
+        )
+        local = torch.stack(
+            [
+                ell.flatten(1).sum(0),
+                (ell * ell).flatten(1).sum(0),
+                ell_var.flatten(1).sum(0),
+            ]
+        )
         rho = correlations_fn(z.view(B, H, W), ok.view(B, H, W).bool(), panel_map)
     return profile, sums, lone, local, rho

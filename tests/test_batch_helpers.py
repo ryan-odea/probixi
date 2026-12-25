@@ -1,0 +1,71 @@
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+
+
+def _box_sum_pool(x, r):
+    # the radial model's former box sum, two average pools times (2r+1)^2
+    y = x.reshape(-1, 1, *x.shape[-2:])
+    k = 2 * r + 1
+    y = F.avg_pool2d(y, (k, 1), stride=1, padding=(r, 0), count_include_pad=True)
+    y = F.avg_pool2d(y, (1, k), stride=1, padding=(0, r), count_include_pad=True)
+    return (y * float(k * k)).reshape(x.shape)
+
+
+@pytest.mark.parametrize("shape", [(37, 41), (3, 37, 41), (2, 3, 37, 41)])
+def test_box_sum_takes_any_leading_dims(shape):
+    from probixi.peakfinding.peaks.neighborhood import _box_sum
+
+    x = torch.rand(shape, dtype=torch.float64)
+    for r in (1, 4, 9):
+        torch.testing.assert_close(_box_sum(x, r), _box_sum_pool(x, r))
+
+
+def test_local_mean_is_the_clipped_annulus_mean():
+    from probixi.peakfinding.noise.radial_frame import _local_mean
+
+    torch.manual_seed(0)
+    e = torch.randn(2, 30, 30, dtype=torch.float64)
+    m = (torch.rand(30, 30) > 0.1).to(torch.float64)
+    mean, var = _local_mean(e * m, m, 2, 4)
+    i, j = 15, 12
+    win = (slice(i - 4, i + 5), slice(j - 4, j + 5))
+    ring = torch.ones(9, 9, dtype=torch.bool)
+    ring[2:7, 2:7] = False
+    vals = (e[0] * m)[win][ring]
+    n = m[win][ring].sum()
+    assert float(mean[0, i, j]) == pytest.approx(float(vals.sum() / n))
+    assert float(var[0, i, j]) == pytest.approx(
+        float(((vals**2).sum() / n - (vals.sum() / n) ** 2) / n)
+    )
+
+
+def test_photon_transfer_slope_on_a_line():
+    from probixi.peakfinding.noise.radial_frame import _photon_transfer
+
+    level = torch.linspace(1.0, 100.0, 50_000, dtype=torch.float64)
+    assert _photon_transfer(level, 3.0 + 7.5 * level) == pytest.approx(7.5, rel=1e-6)
+    # no usable bins: the median variance-to-level ratio
+    assert _photon_transfer(level[:10], 2.0 * level[:10]) == pytest.approx(2.0)
+
+
+def test_runs_map_file_frames_to_run_frames():
+    from probixi.batch import _runs
+
+    assert _runs([5, 6, 7, 20, 21, 3]) == [(0, 3, 5), (3, 5, 20), (5, 6, 3)]
+    assert _runs([]) == []
+
+
+def test_partly_filtered_chunk_is_unsupported():
+    from probixi.io._compressed import Layout, Unsupported, _stored_raw
+
+    layout = Layout(np.dtype("<u2"), (4, 4), ((2, ()), (1, (4,))), "Deflate")
+    assert _stored_raw(layout, layout.frame_bytes, 0b11) is True
+    assert _stored_raw(layout, 10, 0) is False
+    with pytest.raises(Unsupported):
+        _stored_raw(layout, 10, 0b01)
+    with pytest.raises(Unsupported):
+        _stored_raw(layout, 0, 0)

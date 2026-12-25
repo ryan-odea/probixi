@@ -1424,10 +1424,7 @@ class Probixi:
         ).flatten()
 
     def _sync_integration_noise(self) -> None:
-        """Give the indexer the noise terms of integration: the factor the finder's
-        variance maps carry beyond the model's variance, the model's neighbour
-        correlations ``((dy, dx), r)``, and for the batched frame model its read
-        variance and local term."""
+        # the indexer's noise terms: variance scale, rho, and the frame model's read and local maps
         if self.indexer is None or self._noise is None or self._finder is None:
             return
         self.indexer._var_scale2 = self._finder.variance_scale()

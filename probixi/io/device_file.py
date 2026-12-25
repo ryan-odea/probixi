@@ -1,21 +1,3 @@
-"""Decode a whole file's frames on the GPU from a copy of its bytes there.
-
-A :class:`~probixi.io.fetch.FileImage` holds a file's bytes in pinned host
-memory. :class:`DeviceFile` opens that image with h5py's file-object driver,
-so the chunk index comes out of RAM rather than the filesystem, parses each
-frame's compressed blocks once with :class:`~probixi.io._compressed.Layout`, and
-copies the file to the GPU. Frames then decode in any order and any number of
-times with nvCOMP (:class:`probixi.kernels.decode.Decoder`), reading the file's
-bytes in place: the block table points at the chunk offsets in the device copy.
-Blocks the decoder needs aligned and the file stores misaligned are copied once
-more, aligned, after the file's bytes.
-
-Two layouts take other paths. Deflate is inflated by CPU threads from the host
-image, as the stream reader does; any layout the GPU decoder cannot take
-(per-event datasets, assembled panels, virtual datasets, LZF, unchunked data)
-is read by h5py from the host image. Neither touches the filesystem.
-"""
-
 from __future__ import annotations
 
 import io
@@ -28,13 +10,20 @@ import hdf5plugin  # noqa: F401  (registers bitshuffle, LZ4, Zstd for the h5py p
 import numpy as np
 import torch
 
-from ._compressed import Layout, Unsupported
+from ._compressed import (
+    Layout,
+    Unsupported,
+    _chunk_info,
+    _chunk_tables,
+    _inflate,
+    _stored_raw,
+)
 from .assemble import assemble_batch
 from .fetch import FileImage
 
 __all__ = ["DeviceFile"]
 
-#: bytes of the pinned buffer the realigned blocks go to the device through
+# Bytes of the pinned buffer the realigned blocks go to the device through
 EXTRAS_STAGE = 256 << 20
 
 
@@ -69,36 +58,7 @@ def _torch_dtype(dtype: np.dtype) -> torch.dtype:
 
 
 class DeviceFile:
-    """One file's frames, decodable on the GPU in any order.
-
-    Parameters
-    ----------
-    image : FileImage
-        The file's bytes in host memory; kept until :meth:`close`.
-    infos : H5Info or list of H5Info
-        The loader's entries for this file (dataset, event range, events,
-        placements); a file listed event by event has one entry per event. Their
-        frames are numbered 0, 1, ... in entry order.
-    device : torch.device
-        CUDA device.
-    decoders : dict
-        Cache of :class:`~probixi.kernels.decode.Decoder` keyed by codec and frame
-        size, shared by the files one worker decodes.
-    kernel : module
-        ``probixi.kernels.decode`` (``select("decode", True)``).
-    stream : torch.cuda.Stream, optional
-        Stream for the host-to-device copy; the current stream by default.
-    threads : int
-        CPU threads that inflate Deflate chunks.
-
-    Attributes
-    ----------
-    mode : {"device", "inflate", "h5py"}
-        How the frames are decoded.
-    n_frames : int
-        Frames over all entries.
-    """
-
+    # one file's frames from its bytes on the GPU; mode: device (nvCOMP), inflate or h5py
     def __init__(
         self,
         image: FileImage,
@@ -127,8 +87,6 @@ class DeviceFile:
         except Unsupported as exc:
             self.mode, self.reason = "h5py", str(exc)
 
-    # -- setup -----------------------------------------------------------------
-
     def _decoder(self, layout: Layout):
         key = (layout.codec, layout.frame_bytes)
         if key not in self.decoders:
@@ -137,41 +95,29 @@ class DeviceFile:
             )
         return self.decoders[key]
 
-    def _chunk(self, info, j, tables):
-        # Byte offset, size and filter mask of the one chunk holding frame j of info
-        if info.events is not None:
-            d = self.h5[info.dataset.replace("%", info.events[j])]
-            if d.chunks is None or d.id.get_num_chunks() != 1:
-                raise Unsupported("per-event dataset that is not one chunk")
-            c = d.id.get_chunk_info(0)
-            return d, (c.byte_offset, c.size, c.filter_mask)
-        d = self.h5[info.dataset]
-        key = d.id.id
-        if key not in tables:
-            if d.is_virtual:
-                raise Unsupported("virtual dataset")
-            table: dict[int, tuple[int, int, int]] = {}
-            d.id.chunk_iter(
-                lambda c: table.__setitem__(
-                    c.chunk_offset[0], (c.byte_offset, c.size, c.filter_mask)
-                )
-            )
-            tables[key] = table
-        if j not in tables[key] or tables[key][j][1] == 0:
-            raise Unsupported("unallocated fill chunk")
-        return d, tables[key][j]
-
     def _prepare(self, stream) -> None:
         if any(info.placements is not None for info in self.infos):
             raise Unsupported("detector assembly")
-        layouts, chunks, tables = {}, [], {}
+        sources, layouts = [], {}
         for info, j in self.where:
-            d, chunk = self._chunk(info, j, tables)
-            # per-event files hold one dataset per frame: read the layout of the first
+            if info.events is not None:
+                # per-event files hold one dataset per frame, each one chunk
+                d = self.h5[info.dataset.replace("%", info.events[j])]
+                if d.chunks is None or d.id.get_num_chunks() != 1:
+                    raise Unsupported("per-event dataset that is not one chunk")
+                j = 0
+            else:
+                d = self.h5[info.dataset]
+                if d.is_virtual:
+                    raise Unsupported("virtual dataset")
             key = (d.dtype.str, d.shape, d.chunks, d.compression, d.compression_opts)
             if key not in layouts:
                 layouts[key] = Layout.read(d)
-            chunks.append(chunk)
+            sources.append((d, j))
+        tables = _chunk_tables(sources, min_frames=1)
+        chunks = [_chunk_info(d, j, tables) for d, j in sources]
+        if any(size == 0 for _, size, _ in chunks):
+            raise Unsupported("unallocated fill chunk")
         if len(set(layouts.values())) != 1:
             raise Unsupported("mixed layouts in one file")
         layout = next(iter(layouts.values()))
@@ -182,6 +128,7 @@ class DeviceFile:
                 raise Unsupported("LZF-compressed chunks are read by h5py")
             self.mode = "inflate"
             self._inflated = replace(layout, codec=None)
+            self._raw = [_stored_raw(layout, size, mask) for _, size, mask in chunks]
             return
         self.mode = "device"
         decoder = self._decoder(layout)
@@ -217,9 +164,7 @@ class DeviceFile:
         self.dev = dev
 
     def _stage_extras(self, dev, extras, view, pad, stream) -> None:
-        # The realigned blocks go up through a bounded pinned buffer: one for all
-        # of them can be nearly the whole file, which torch's pinned allocator
-        # rounds up to a power of two and keeps cached
+        # bounded pinned buffer: torch would round one for the whole file up and keep it
         stage = max(EXTRAS_STAGE, max(n for _, _, n in extras))
         span = extras[-1][0] + extras[-1][2] - pad
         host = torch.empty(min(stage, span), dtype=torch.uint8, pin_memory=True)
@@ -237,11 +182,8 @@ class DeviceFile:
         dev[start:end].copy_(host[: end - start], non_blocking=True)
         self._extras_host = host
 
-    # -- decoding --------------------------------------------------------------
-
     def decode(self, indices: Sequence[int]) -> torch.Tensor:
-        """Frames ``indices`` (0-based over the entries) as a ``(B, ss, fs)`` tensor
-        on the device, in the stored dtype for ``device``/``inflate`` modes."""
+        # frames `indices` (0-based over the entries) as (B, ss, fs) on the device
         indices = [int(i) for i in indices]
         if self.mode == "device":
             return self._decode_device(indices)
@@ -279,32 +221,22 @@ class DeviceFile:
         layout = self._inflated
         decoder = self._decoder(layout)
         stride, size = decoder.stride, layout.frame_bytes
-        skipped = (1 << len(self.layout.filters)) - 1
         shuffled = int(self.layout.filters[0][0] == 2)
         host = torch.empty((len(indices), stride), dtype=torch.uint8, pin_memory=True)
         out = host[:, :size].numpy()
         view = self.image.view()
-        shuffles = []
 
         def inflate(k: int, i: int) -> None:
-            offset, length, mask = self.chunks[i]
+            offset, length, _ = self.chunks[i]
             raw = view[offset : offset + length]
-            if mask == skipped and length == size:
+            if self._raw[i]:
                 out[k] = np.frombuffer(raw, dtype=np.uint8)
             else:
-                from deflate import zlib_decompress
+                _inflate(raw, out[k])
 
-                out[k] = np.frombuffer(
-                    zlib_decompress(bytes(raw), size), dtype=np.uint8
-                )
-
-        for i in indices:
-            offset, length, mask = self.chunks[i]
-            shuffles.append(
-                (0, 0 if (mask == skipped and length == size) else shuffled)
-            )
         with ThreadPoolExecutor(self.threads) as pool:
             list(pool.map(inflate, range(len(indices)), indices))
+        shuffles = [(0, 0 if self._raw[i] else shuffled) for i in indices]
         copies = [(k * stride, k * stride, size) for k in range(len(indices))]
         empty = torch.empty((0, 4), dtype=torch.int64)
         return decoder.decode(
@@ -335,9 +267,7 @@ class DeviceFile:
         return torch.from_numpy(arr).to(self.device)
 
     def close(self, release: bool = True) -> None:
-        """Free the device copy and close the h5py handle; ``release`` also gives
-        the host image back to its pool (False while another entry of the same
-        file still reads it)."""
+        # free the device copy and the h5py handle; release returns the image to its pool
         self.dev = None
         self.frames = None
         try:

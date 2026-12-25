@@ -1,38 +1,3 @@
-"""Per-reflection error model of a probixi database.
-
-For ``y = intensity + n_pixels * background - background_model``, the disk sum less
-the model background (ADU), and ``S`` the signal in the disk (ADU)::
-
-    Var(y | S) = err_a + err_b S
-
-Each term has two estimates.
-
-- The noise model's. ``A`` is ``reflections.model_var``, the model's variance of
-  ``y`` at zero signal (the disk's pixels and the local term of their model
-  background, with the neighbour correlations). ``B`` is the signal gain,
-  ``integration.adu_per_photon`` (ADU per signal photon).
-- The empirical one, from the run's spot-free boxes (``null_boxes``: the same
-  integration where no reflection lies). The scatter of their ``excess`` over
-  ``model_var`` is the ratio of the empirical ``A`` to the model's
-  (``ratio_a``). The photon part of that scatter, the slope of the boxes'
-  variance against their photon level, is the ratio of the empirical ``B`` to
-  the model's (``ratio_b``); it exists only where the boxes identify it
-  (:data:`SHARE_SPREAD`, :data:`PHOTON_DOMINATED`).
-
-A term takes the model's value while the two agree within :data:`TOLERANCE`. Past
-it the term takes the empirical value, the model's times the ratio, with a
-warning: the noise model does not describe this run. A run with too few boxes
-keeps the model's values unchecked.
-
-A relative variance of the signal (a term in ``S^2``) is not recorded: it has
-the form of the scale error, which the merging program fits. The distribution is
-the deviance-scaled Poisson of TorchSX with that variance (:data:`FAMILY`).
-
-``error_model`` records both estimates, the choice and, in ``scatter``, the scatter
-under the chosen law of the boxes (whole, partly masked, by disk size) and of the
-reflections past their crystal's limit.
-"""
-
 from __future__ import annotations
 
 import json
@@ -49,33 +14,30 @@ from .db import (
     MODEL_VAR_SAMPLE,
     MODEL_VAR_SEED,
     _probixi_version,
+    _robust_sd,
 )
 
 __all__ = ["FAMILY", "TOLERANCE", "calibrate_error_model"]
 
-#: distribution of y given S that err_a, err_b parameterise
+# Distribution of y given S that err_a, err_b parameterise (docs/overview/io.md)
 FAMILY = "poisson_deviance"
-#: largest relative disagreement of the empirical and the model's term at which
-#: the model's is kept
+# Largest relative disagreement at which a term keeps the noise model's value
 TOLERANCE = 0.10
-#: the photon share of ``model_var`` must spread this much (5 to 95%) over the
-#: boxes for their variance to give a read and a photon part
+# Photon share spread (5-95%) the boxes need to separate read and photon parts
 SHARE_SPREAD = 0.3
-#: with at least this photon share in 95% of the boxes, their scatter is the
-#: photon part's
+# Photon share in 95% of the boxes above which their scatter is the photon part's
 PHOTON_DOMINATED = 0.9
-#: boxes farther than this from 0, in sigma of the fit, are left out of it
+# Boxes beyond this many sigma of the fit are left out of it
 FIT_CLIP = 5.0
-#: margin (nm^-1) past a crystal's limit that keeps its signal out of the scatter check
+# Margin (nm^-1) past a crystal's limit for the reflections of the scatter check
 REF_OFFSET = 1.0
 _FIT_ITERS = 8
-#: tail probabilities, each side, of the scatter check
+# Tail probabilities, each side, of the scatter check
 _TAILS = (1e-3, 1e-5)
 
 
 def _fit_ratio(y, a) -> Optional[float]:
-    """The factor ``k`` of ``y^2 = k a``: weighted least squares (weights
-    ``1 / a^2``) over the values within FIT_CLIP sigma of the fit."""
+    # k of y^2 = k a: WLS (weights 1 / a^2) over the values within FIT_CLIP sigma
     k = 1.0
     for _ in range(_FIT_ITERS):
         keep = y * y < FIT_CLIP**2 * k * a
@@ -92,9 +54,7 @@ def _fit_ratio(y, a) -> Optional[float]:
 
 
 def _fit_photon_ratio(y, a, ap) -> Optional[float]:
-    """The photon factor ``k_p`` of ``y^2 = k_r (a - ap) + k_p ap``, fitted as
-    :func:`_fit_ratio` fits its one factor; None when either factor comes out
-    non-positive."""
+    # k_p of y^2 = k_r (a - ap) + k_p ap as _fit_ratio; None for a non-positive factor
     ar = a - ap
     kr = kp = 1.0
     for _ in range(_FIT_ITERS):
@@ -103,7 +63,12 @@ def _fit_photon_ratio(y, a, ap) -> Optional[float]:
             return None
         w = 1.0 / a[keep] ** 2
         y2, r, p = y[keep] ** 2, ar[keep], ap[keep]
-        m = np.array([[np.sum(w * r * r), np.sum(w * r * p)], [np.sum(w * r * p), np.sum(w * p * p)]])
+        m = np.array(
+            [
+                [np.sum(w * r * r), np.sum(w * r * p)],
+                [np.sum(w * r * p), np.sum(w * p * p)],
+            ]
+        )
         try:
             k = np.linalg.solve(m, np.array([np.sum(w * y2 * r), np.sum(w * y2 * p)]))
         except np.linalg.LinAlgError:
@@ -118,10 +83,7 @@ def _fit_photon_ratio(y, a, ap) -> Optional[float]:
 
 
 def _robust_var(z) -> Optional[float]:
-    if z.size < 2:
-        return None
-    s = 1.4826 * np.median(np.abs(z - np.median(z)))
-    return float(s * s)
+    return _robust_sd(z) ** 2 if z.size >= 2 else None
 
 
 def _score(im, bg, var, gain) -> dict:
@@ -133,12 +95,14 @@ def _score(im, bg, var, gain) -> dict:
     nn = np.clip(n, 1e-12, None)
     dev = np.where(
         pos,
-        2.0 * (np.where(n > 0, nn * np.log(nn / np.where(pos, lam, 1.0)), 0.0) - (n - lam)),
+        2.0
+        * (np.where(n > 0, nn * np.log(nn / np.where(pos, lam, 1.0)), 0.0) - (n - lam)),
         0.0,
     )
     r = np.where(
         pos,
-        np.sign(n - lam) * np.sqrt(np.clip(dev, 0.0, None) * np.where(pos, lam, 1.0) / vph),
+        np.sign(n - lam)
+        * np.sqrt(np.clip(dev, 0.0, None) * np.where(pos, lam, 1.0) / vph),
         (n - lam) / np.sqrt(vph),
     )
     out = {"n": int(r.size), "robust_var": _robust_var(r)}
@@ -154,13 +118,11 @@ def _boxes(conn) -> Optional[dict]:
     tables = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
     if "null_boxes" not in tables:
         return None
-    rows = conn.execute(
-        """
+    rows = conn.execute("""
         SELECT excess AS y, model_var AS a, model_var_photon AS ap, n_pixels AS n_pix,
                coalesce(n_masked, 0) AS n_masked
         FROM null_boxes WHERE model_var > 0 AND excess IS NOT NULL AND n_pixels > 0
-        """
-    ).fetchnumpy()
+        """).fetchnumpy()
     out = {k: np.asarray(rows[k], dtype=np.float64) for k in ("y", "a", "ap")}
     out["ap"] = np.clip(np.nan_to_num(out["ap"], nan=0.0), 0.0, out["a"])
     out.update({k: np.asarray(rows[k]).astype(np.int64) for k in ("n_pix", "n_masked")})
@@ -168,8 +130,7 @@ def _boxes(conn) -> Optional[dict]:
 
 
 def _empirical(boxes: Optional[dict]) -> dict:
-    """``ratio_a``, ``ratio_b`` (empirical over model; None where the boxes do not
-    give it), the boxes fitted and the quantiles of their photon share."""
+    # ratio_a, ratio_b (None where the boxes cannot give it), boxes, photon share
     out = {"ratio_a": None, "ratio_b": None, "n_boxes": 0, "photon_share": None}
     if boxes is None:
         return out
@@ -237,9 +198,13 @@ def calibrate_error_model(
     tables = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
     if not {"integration", "reflections", "crystals"} <= tables:
         return None
-    if "model_var" not in {r[0] for r in conn.execute("DESCRIBE reflections").fetchall()}:
+    if "model_var" not in {
+        r[0] for r in conn.execute("DESCRIBE reflections").fetchall()
+    }:
         return None
-    if not conn.execute("SELECT count(*) FROM reflections WHERE model_var > 0").fetchone()[0]:
+    if not conn.execute(
+        "SELECT count(*) FROM reflections WHERE model_var > 0"
+    ).fetchone()[0]:
         return None
     row = conn.execute("SELECT adu_per_photon FROM integration LIMIT 1").fetchone()
     gain = float(signal_gain) if signal_gain else float((row[0] if row else 0.0) or 0.0)
@@ -266,7 +231,9 @@ def calibrate_error_model(
         "a_source": source_a,
         "b_source": source_b,
         "signal_gain": gain,
-        "signal_gain_source": "argument" if signal_gain else "integration.adu_per_photon",
+        "signal_gain_source": (
+            "argument" if signal_gain else "integration.adu_per_photon"
+        ),
         "err_b": err_b,
         "ratio_a": emp["ratio_a"],
         "ratio_b": emp["ratio_b"],
@@ -278,7 +245,9 @@ def calibrate_error_model(
         "scatter": json.dumps(_scatter(conn, boxes, factor_a, err_b, alpha, offset)),
         "probixi_version": _probixi_version(),
     }
-    conn.execute("DROP TABLE IF EXISTS error_model_cells")  # written by earlier versions
+    conn.execute(
+        "DROP TABLE IF EXISTS error_model_cells"
+    )  # written by earlier versions
     conn.execute(_ERROR_MODEL_SCHEMA)
     conn.execute(
         f"INSERT INTO error_model ({', '.join(record)}) VALUES ({', '.join('?' * len(record))})",
@@ -288,9 +257,7 @@ def calibrate_error_model(
 
 
 def _scatter(conn, boxes, factor_a, err_b, alpha, offset) -> dict:
-    """Scatter under the chosen law: the robust variance of ``y / sqrt(err_a)`` over
-    the boxes (whole, partly masked, each disk size with enough of them), and the
-    deviance residuals of the reflections past their crystal's limit."""
+    # robust variance of y / sqrt(err_a) on the boxes, deviance residuals past the limit
     out = {}
     if boxes is not None and boxes["y"].size:
         z = boxes["y"] / np.sqrt(factor_a * boxes["a"])
@@ -299,7 +266,11 @@ def _scatter(conn, boxes, factor_a, err_b, alpha, offset) -> dict:
         sizes, counts = np.unique(boxes["n_pix"][whole], return_counts=True)
         for n in sizes[counts >= MODEL_VAR_MIN_OBS]:
             groups[f"disk_{int(n)}"] = whole & (boxes["n_pix"] == n)
-        out["boxes"] = {g: {"n": int(m.sum()), "robust_var": _robust_var(z[m])} for g, m in groups.items() if m.any()}
+        out["boxes"] = {
+            g: {"n": int(m.sum()), "robust_var": _robust_var(z[m])}
+            for g, m in groups.items()
+            if m.any()
+        }
     ref = None
     for a in (alpha, None) if alpha is not None else (None,):
         gate, params = ("", []) if a is None else ("AND c.enrich_p <= ?", [float(a)])

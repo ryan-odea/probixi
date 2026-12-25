@@ -303,22 +303,17 @@ class NoiseModel(nn.Module):
             and p.M2_.is_contiguous()
         )
 
-    #: True for a model whose prediction depends on the frame being scored
+    # True for a model whose prediction depends on the frame being scored
     per_frame = False
-    #: per-pixel fill for missing/flagged values at load (set by batch.fit_batch)
+    # per-pixel fill for missing or flagged values at load (batch.fit_batch)
     frame_fill: Optional[Tensor] = None
 
     def observe(self, frame: Tensor) -> None:
-        """Adapt the prediction to ``frame`` before it is scored.
-
-        :meth:`clean` calls it on every frame. The running model's prediction does
-        not depend on the frame; a per-frame model overrides this.
-        """
+        # adapt the prediction to the frame before it is scored; a per-frame model overrides
+        return
 
     def remember_cleaned(self, frames: Iterable[Tensor], ok: Iterable[Tensor]) -> None:
-        """Frames cleaned at load and their per-frame masks: :meth:`clean` returns
-        each one's mask instead of testing the flags again, since its missing
-        pixels already hold the fill. Kept until the next call."""
+        # frames cleaned at load and their masks, which clean returns instead of re-testing
         self._cleaned = [(weakref.ref(f), k) for f, k in zip(frames, ok)]
 
     def _cleaned_ok(self, frame: Tensor) -> Optional[Tensor]:

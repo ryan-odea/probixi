@@ -1257,7 +1257,13 @@ class Indexer:
                     ]
                 if self.integrate.null_boxes > 0 and crystals and b["mean"] is not None:
                     self._null_boxes_frame(
-                        crystals, b["pos"], b["excess"], b["var"], b["mask"], b["mean"], b["idx"]
+                        crystals,
+                        b["pos"],
+                        b["excess"],
+                        b["var"],
+                        b["mask"],
+                        b["mean"],
+                        b["idx"],
                     )
                 self._flag_overlaps(crystals)
                 stats.indexed += bool(crystals)
@@ -1419,12 +1425,7 @@ class Indexer:
         return 1.0
 
     def _signal_gain(self) -> float:
-        """Variance per unit of signal of a sum over a whole spot (ADU per photon).
-
-        A gain measured on single pixels falls short of it by the charge a photon
-        leaves in the neighbours: scaled by ``1 + 2 sum rho``. A gain given
-        (``IntegrateConfig.adu_per_photon``, the geometry's) is per photon already.
-        """
+        # ADU per photon of a whole-spot sum: a measured pixel gain times 1 + 2 sum rho
         if (
             self.integrate.adu_per_photon is None
             and self._measured_gain is not None
@@ -1458,7 +1459,7 @@ class Indexer:
         mean: Tensor,
         frame_index: Optional[int],
     ) -> None:
-        """Integrate ``integrate.null_boxes`` spot-free positions on one frame."""
+        # integrate.null_boxes spot-free positions of one frame, for the error model check
         active = [
             r
             for r in crystals

@@ -320,6 +320,20 @@ def _chunk_info(source, i, tables):
     return info.byte_offset, info.size, info.filter_mask
 
 
+def _stored_raw(layout, size, mask):
+    # True for a chunk HDF5 stored unfiltered (every filter bit set); partial is unsupported
+    raw = mask == (1 << len(layout.filters)) - 1 and size == layout.frame_bytes
+    if size == 0 or (mask and not raw):
+        raise Unsupported("unallocated or partially filtered chunk")
+    return raw
+
+
+def _inflate(data, out):
+    from deflate import zlib_decompress
+
+    out[:] = np.frombuffer(zlib_decompress(bytes(data), len(out)), np.uint8)
+
+
 def _cpu_chunks(sources, layouts, fds, tables=None):
     kinds = set(layouts.values())
     codecs = {k.codec for k in kinds}
@@ -328,14 +342,11 @@ def _cpu_chunks(sources, layouts, fds, tables=None):
     if len(kinds) != 1 or not codecs <= {"Deflate", "LZF"}:
         return None
     layout = kinds.pop()
-    # A mask with every filter bit set means HDF5 stored the chunk unfiltered
-    skipped, shuffled = (1 << len(layout.filters)) - 1, int(layout.filters[0][0] == 2)
+    shuffled = int(layout.filters[0][0] == 2)
     chunks = []
     for source, i in sources:
         offset, size, mask = _chunk_info(source, i, tables)
-        raw = mask == skipped and size == layout.frame_bytes
-        if size == 0 or (mask and not raw):
-            raise Unsupported("unallocated or partially filtered chunk")
+        raw = _stored_raw(layout, size, mask)
         name = source.file.filename
         if name not in fds:
             fds[name] = os.open(name, os.O_RDONLY)
@@ -350,11 +361,7 @@ def _load(fd, offset, size, codec, out):
     if codec is None:
         n = os.preadv(fd, [out], offset)
     else:
-        from deflate import zlib_decompress
-
-        out[:] = np.frombuffer(
-            zlib_decompress(os.pread(fd, size, offset), len(out)), np.uint8
-        )
+        _inflate(os.pread(fd, size, offset), out)
         n = len(out)
     if n != len(out):
         raise ValueError(f"chunk at byte {offset} holds {n} of {len(out)} bytes")

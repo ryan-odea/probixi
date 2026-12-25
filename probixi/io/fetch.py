@@ -1,21 +1,3 @@
-"""Pull whole files into RAM ahead of the GPU.
-
-A run's files are read whole, in fixed-size pieces at offsets that are multiples
-of the piece size, by a pool of reader threads that share one queue of pieces.
-The pieces of the oldest unfinished file go first, so reads run in parallel
-within a file and across files without knowing how the filesystem lays them out.
-A power-of-two piece aligned to the file start is aligned to every power-of-two
-stripe or block up to its own size.
-
-The number of reads in flight starts small and doubles while the throughput it
-buys keeps rising; it is probed again from time to time, since the load on a
-shared filesystem changes. Finished files wait in a RAM buffer of pinned host
-memory, bounded by a byte budget, until a consumer takes them, and the readers
-pause while the buffer is full. Each piece is dropped from the page cache once
-read: the page cache counts against a job's memory limit, and a deep buffer
-would otherwise hold every file twice.
-"""
-
 from __future__ import annotations
 
 import os
@@ -33,22 +15,18 @@ import torch
 
 __all__ = ["FileImage", "FilePool", "memory_budget", "PIECE"]
 
-#: bytes per read; a power of two, aligned to the file start
+# Bytes per read: a power of two aligned to the file start, so aligned to any stripe
 PIECE = 8 << 20
-#: share of the job's free memory the RAM buffer may take by default
+# Share of the job's free memory the RAM buffer may take by default
 BUDGET_FRACTION = 0.5
-#: throughput gain that keeps the reads in flight doubling
+# Throughput gain that keeps the reads in flight doubling
 GROW_GAIN = 1.10
-#: windows at the settled concurrency between two probes upward
+# Windows at the settled concurrency between two probes upward
 PROBE_EVERY = 8
 
 
 def memory_budget(fraction: float = BUDGET_FRACTION) -> int:
-    """Bytes the RAM buffer may hold: a share of the job's free memory.
-
-    The limit is the smallest ``memory.max`` on the path of this process's
-    cgroup (v2), or the node's available memory when there is none.
-    """
+    # share of the smallest cgroup v2 memory.max on this process's path, else MemAvailable
     limit, used = None, 0
     try:
         rel = Path("/proc/self/cgroup").read_text().splitlines()[0].split("::", 1)[1]
@@ -87,12 +65,7 @@ def _drop_cache(fd: int, offset: int, length: int) -> None:
 
 @dataclass
 class FileImage:
-    """One file's bytes in pinned host memory.
-
-    ``data`` is a view of the first ``size`` bytes of ``buffer``, which the pool
-    reuses once :meth:`release` is called.
-    """
-
+    # one file's bytes in pinned host memory; the pool reuses the buffer after release
     index: int
     path: str
     size: int
@@ -127,34 +100,7 @@ class _Reading:
 
 
 class FilePool:
-    """Read files whole into a bounded RAM buffer, yielding each when complete.
-
-    Parameters
-    ----------
-    paths : sequence of str
-        Files in processing order; each is read once.
-    budget : int, optional
-        Bytes of pinned host memory the buffer may hold, reading files included.
-        :func:`memory_budget` by default. A file larger than the budget is still
-        read, alone.
-    piece : int
-        Bytes per read.
-    in_flight : int
-        Reads in flight to start with.
-    max_in_flight : int
-        Upper bound on reads in flight, also the reader thread count.
-    adapt : bool
-        Tune the reads in flight by measured throughput; False keeps ``in_flight``.
-    pin : bool
-        Pinned host buffers, which let the copy to the GPU run asynchronously.
-
-    Notes
-    -----
-    Files are yielded in the order they complete. ``stats`` records the bytes
-    read, the wall time, each file's read time, the time the consumer waited for
-    a file (a buffer that keeps running dry means the run is limited by I/O) and
-    the concurrency at each adaptation window.
-    """
+    # read files whole, in parallel pieces, into a bounded RAM buffer; yields each when done
 
     def __init__(
         self,
@@ -186,15 +132,7 @@ class FilePool:
         self._ready: queue.Queue = queue.Queue()
         self._stop = threading.Event()
 
-    # -- buffers ---------------------------------------------------------------
-
-    # Buffers are pageable memory pinned in place with cudaHostRegister: torch's
-    # pinned allocator rounds every allocation up to a power of two, which would
-    # take 16 GB for an 8.8 GB file. Every buffer, in use or free, counts against
-    # the budget; free buffers too small for the next file are given back. A
-    # buffer is unregistered when dropped or, failing that, when collected: a
-    # freed range the driver still holds registered fails a later registration at
-    # that address, and the error surfaces at the next kernel launch.
+    # pageable buffers pinned with cudaHostRegister (torch rounds pinned sizes to 2^k)
 
     def _fit(self, size: int) -> Optional[torch.Tensor]:
         fits = [b for b in self._free if b.numel() >= size]
@@ -238,12 +176,10 @@ class FilePool:
             self._cond.notify_all()
 
     def close(self) -> None:
-        """Give back the free buffers; buffers of unreleased images stay pinned."""
+        # give back the free buffers; those of unreleased images stay pinned
         with self._cond:
             while self._free:
                 self._drop(self._free.pop())
-
-    # -- reading ---------------------------------------------------------------
 
     def _read(self, job: _Reading, offset: int, length: int) -> None:
         view = memoryview(job.buffer.numpy())
@@ -333,8 +269,7 @@ class FilePool:
                                 FileImage(i, self.paths[i], 0, buf, 0.0, self)
                             )
                     blocked |= bool(pending) and not any(j.pieces for j in active)
-                    # fill the reads in flight, oldest file first
-                    # (a read that finishes at once runs its callback here, under the lock)
+                    # fill the reads in flight, oldest file first (callbacks may run here)
                     for job in list(active):
                         while job.pieces and outstanding < self.in_flight:
                             offset, length = job.pieces.popleft()
