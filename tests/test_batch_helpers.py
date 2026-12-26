@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -110,3 +112,43 @@ def test_radial_fit_in_single_precision_matches_double(monkeypatch):
     level = torch.rand(20_000, generator=g) * 50 + 5
     want = rf._photon_transfer(level.double(), 2.0 * level.double())
     assert rf._photon_transfer(level, 2.0 * level) == pytest.approx(want, rel=1e-4)
+
+
+@pytest.mark.parametrize("keep", [None, 5, 0])
+def test_cpu_decoded_frames_are_decompressed_once(tmp_path, monkeypatch, keep):
+    import h5py
+
+    import probixi.io.device_file as df
+    from probixi.io.fetch import FilePool
+
+    data = np.random.default_rng(0).poisson(3.0, (9, 32, 16)).astype(np.int16)
+    path = tmp_path / "deflate.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset(
+            "d", data=data, chunks=(1, 32, 16), compression="gzip", shuffle=True
+        )
+    info = SimpleNamespace(
+        dataset="d", events=None, placements=None, event_start=0, n_frames=9
+    )
+    if keep is not None:
+        monkeypatch.setattr(df, "_keep_budget", lambda device: keep * data[0].nbytes)
+    pool = FilePool([str(path)], budget=1 << 20)
+    try:
+        source = df.DeviceFile(next(iter(pool)), info, torch.device("cpu"), {}, None)
+        assert source.mode == "h5py"
+        read = []
+        decode = source._decode_h5py
+        monkeypatch.setattr(
+            source, "_decode_h5py", lambda i: read.extend(i) or decode(i)
+        )
+        for want in ([0, 4, 8], range(9), [3, 3, 1], range(9)):
+            got = source.decode(want)
+            assert torch.equal(got, torch.from_numpy(data[list(want)]))
+            got.zero_()  # a caller's changes never reach the kept frames
+        if keep is None:
+            assert sorted(read) == list(range(9))
+        assert len(source._kept) == (9 if keep is None else keep)
+        source.close()
+        assert not source._kept
+    finally:
+        pool.close()

@@ -19,12 +19,25 @@ from ._compressed import (
     _stored_raw,
 )
 from .assemble import assemble_batch
-from .fetch import FileImage
+from .fetch import FileImage, memory_budget
 
 __all__ = ["DeviceFile"]
 
 # Bytes of the pinned buffer the realigned blocks go to the device through
 EXTRAS_STAGE = 256 << 20
+
+
+# Share of the free memory the decoded frames of one file may keep
+KEEP_FRACTION = 0.25
+
+
+def _keep_budget(device: torch.device) -> int:
+    # bytes: free on the GPU, torch's own unused blocks included, else free in RAM
+    if device.type != "cuda":
+        return memory_budget(KEEP_FRACTION)
+    free = torch.cuda.mem_get_info(device)[0]
+    unused = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    return int(KEEP_FRACTION * (free + unused))
 
 
 class _MemoryFile(io.RawIOBase):
@@ -82,6 +95,8 @@ class DeviceFile:
         self.h5 = h5py.File(_MemoryFile(image.view()), "r")
         self.dev: Optional[torch.Tensor] = None
         self.ready: Optional[torch.cuda.Event] = None
+        self._kept: dict[int, torch.Tensor] = {}
+        self._keep: Optional[int] = None
         try:
             self._prepare(stream)
         except Unsupported as exc:
@@ -129,9 +144,8 @@ class DeviceFile:
             if layout.codec == "LZF":
                 raise Unsupported("LZF-compressed chunks are read by h5py")
             self._inflated = replace(layout, codec=None)
-            self._decoder(
-                self._inflated
-            )  # unshuffles on the device, so needs nvCOMP too
+            # unshuffles on the device, so needs nvCOMP too
+            self._decoder(self._inflated)
             self.mode = "inflate"
             self._raw = [_stored_raw(layout, size, mask) for _, size, mask in chunks]
             return
@@ -192,9 +206,20 @@ class DeviceFile:
         indices = [int(i) for i in indices]
         if self.mode == "device":
             return self._decode_device(indices)
-        if self.mode == "inflate":
-            return self._decode_inflate(indices)
-        return self._decode_h5py(indices)
+        # the CPU decompresses these: a file is read by several passes, so keep its frames
+        new = [i for i in dict.fromkeys(indices) if i not in self._kept]
+        if new:
+            inflate = self.mode == "inflate"
+            stack = self._decode_inflate(new) if inflate else self._decode_h5py(new)
+            if self._keep is None:
+                self._keep = _keep_budget(self.device) // max(1, stack[0].nbytes)
+            room = max(0, self._keep - len(self._kept))
+            if room < len(new):  # the rest of the file is decoded on every pass
+                got = dict(zip(new, stack))
+                self._kept.update((i, got[i].clone()) for i in new[:room])
+                return torch.stack([got.get(i, self._kept.get(i)) for i in indices])
+            self._kept.update(zip(new, stack))
+        return torch.stack([self._kept[i] for i in indices])
 
     def _decode_device(self, indices: list[int]) -> torch.Tensor:
         torch.cuda.current_stream(self.device).wait_event(self.ready)
@@ -275,6 +300,7 @@ class DeviceFile:
         # free the device copy and the h5py handle; release returns the image to its pool
         self.dev = None
         self.frames = None
+        self._kept = {}
         try:
             self.h5.close()
         finally:
