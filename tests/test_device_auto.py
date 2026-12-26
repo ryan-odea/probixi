@@ -129,6 +129,7 @@ def test_cli_multi_gpu_forwards_every_option(tmp_path, monkeypatch):
             "--devices",
             "cpu,cpu",
             "--force-all",
+            "--random-read",
         ],
     )
     assert res.exit_code == 0, res.output

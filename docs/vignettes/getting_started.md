@@ -51,9 +51,11 @@ The device defaults to `auto`, which picks CUDA, then Apple MPS, then CPU.
 | Option | Effect |
 | --- | --- |
 | `--peaks-only` | Peakfinding only, with no cell. `-o` is then a directory of CXI peak files for `indexamajig --peaks=cxi`, or a DuckDB file. |
-| `--start`, `--stop` | Frame range, start inclusive and stop exclusive. |
+| `--random-read` | Read frames in any order across the run, calibrated on a draw from all of it, instead of file by file. By default each file is read whole into memory (decoded on the GPU where nvCOMP can), with a background fitted to that file and the run constants from the first file, or from each `--recalibrate-every` segment's first file. |
+| `--radial-noise` / `--no-radial-noise` | Model each frame's background as its own radial profile over a per-pixel model (on), or keep the per-pixel model alone (off). |
+| `--start`, `--stop` | Frame range, start inclusive and stop exclusive. File by file, only the files holding the range are read. |
 | `--device` | Torch device, for example `cuda`, `cuda:1`, `mps`, or `cpu`. |
-| `--gpus N`, `--devices` | Split the run into contiguous blocks across N GPUs, or an explicit device list, and merge the outputs in order. Calibration runs once, and every worker starts from it. |
+| `--gpus N`, `--devices` | File by file, each worker takes every n-th file and the parts are merged. With `--random-read`, split the run into contiguous blocks across N GPUs, or an explicit device list, and merge the outputs in order. Calibration runs once, and every worker starts from it. |
 | `--workers-per-gpu` | Workers on each device, `1` by default. `auto` starts as many as fit in the free GPU memory after calibration, at most one per two CPU cores and one per 2000 frames. The workers start while the calibration runs, and each first updates its noise model on the frames before its block, which a single run would have seen by then. A prefix of more than 500 frames is sampled in 20 runs of 25 frames spread across it, and the sample is weighted as the whole prefix. The workers re-centre the cell together. Every 32 frames each worker passes on the lattices it accepted, and all workers take the re-centred cell once 200 lattices are pooled, for two rounds or at most 1500 frames per worker. The workers meet at fixed frame counts, and a repeated run therefore gives the same result. The result differs slightly from that of a single run, which re-centres on the first lattices of the run alone. Several workers on one CUDA device need a CUDA MPS daemon, described below. |
 | `--threads-per-worker` | CPU threads per GPU worker. |
 | `--panel` | Panel name for peaks that fall outside every geometry panel. Default `0`. |

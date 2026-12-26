@@ -90,6 +90,8 @@ class DeviceFile:
     def _decoder(self, layout: Layout):
         key = (layout.codec, layout.frame_bytes)
         if key not in self.decoders:
+            if self.kernel is None or self.kernel.library() is None:
+                raise Unsupported("no nvCOMP decoder on this device")
             self.decoders[key] = self.kernel.Decoder(
                 layout.codec, layout.frame_bytes, self.device
             )
@@ -126,8 +128,9 @@ class DeviceFile:
         if layout.codec in ("Deflate", "LZF"):
             if layout.codec == "LZF":
                 raise Unsupported("LZF-compressed chunks are read by h5py")
-            self.mode = "inflate"
             self._inflated = replace(layout, codec=None)
+            self._decoder(self._inflated)  # unshuffles on the device, so needs nvCOMP too
+            self.mode = "inflate"
             self._raw = [_stored_raw(layout, size, mask) for _, size, mask in chunks]
             return
         self.mode = "device"

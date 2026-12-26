@@ -554,6 +554,25 @@ def test_cli_indexing_run_writes_duckdb(tmp_path, run_files, geom_path):
         conn.close()
 
 
+@pytest.mark.cuda
+def test_cli_reads_file_by_file_by_default(tmp_path, run_files, geom_path):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    duckdb = pytest.importorskip("duckdb")
+    lst_path, _, _ = run_files
+    out = tmp_path / "indexed.duckdb"
+    args = ["-i", str(lst_path), "-g", str(geom_path), "-p", str(CELL_FIXTURE), "-o", str(out),
+            "--device", "cuda", "--seed-frames", str(N_NOISE), "--warmup-frames", "4"]  # fmt: skip
+    result = CliRunner().invoke(cli.main, args)
+    assert result.exit_code == 0, result.output
+    assert "File by file" in result.output
+    conn = duckdb.connect(str(out), read_only=True)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM crystals").fetchone()[0] >= N_PLANTED
+    finally:
+        conn.close()
+
+
 def test_cli_peaks_only_writes_duckdb(tmp_path, run_files, geom_path):
     duckdb = pytest.importorskip("duckdb")
     lst_path, _, _ = run_files

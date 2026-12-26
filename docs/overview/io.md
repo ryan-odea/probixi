@@ -20,9 +20,9 @@ The pixel size comes from `res`. A geometry may set `res` at the top level, per 
 
 ## Frame reading and decompression
 
-Frames are read lazily on a background thread, a few batches ahead of the GPU. On CUDA with the `gpu` extra, bitshuffle-LZ4 datasets chunked one frame per chunk are decompressed on the GPU, and the frames never pass through host memory. Other codecs, and every codec without the extra, are decompressed on the CPU.
+With `--random-read`, frames are read lazily on a background thread, a few batches ahead of the GPU. On CUDA with the `gpu` extra, bitshuffle-LZ4 datasets chunked one frame per chunk are decompressed on the GPU, and the frames never pass through host memory. Other codecs, and every codec without the extra, are decompressed on the CPU.
 
-With `--batch`, files are instead read whole into a bounded buffer of pinned host memory, by reader threads that request aligned pieces of the oldest unfinished file first and adapt how many reads are in flight to the measured throughput. Each file is then copied to the GPU once and its frames are decoded there in any order: bitshuffle-LZ4 and Zstd by nvCOMP, Deflate by CPU threads, and anything the decoder cannot take (per-event datasets, assembled panels, virtual datasets, LZF) by h5py from the in-memory copy, without touching the filesystem again.
+By default (file by file), files are instead read whole into a bounded buffer of pinned host memory, by reader threads that request aligned pieces of the oldest unfinished file first and adapt how many reads are in flight to the measured throughput. Each file is then copied to the GPU once and its frames are decoded there in any order: bitshuffle-LZ4 and Zstd by nvCOMP, Deflate by CPU threads, and anything the decoder cannot take (per-event datasets, assembled panels, virtual datasets, LZF) by h5py from the in-memory copy, without touching the filesystem again. Without nvCOMP, the codecs it would decode go to h5py the same way.
 
 ## Outputs
 

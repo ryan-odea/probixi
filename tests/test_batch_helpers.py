@@ -59,6 +59,22 @@ def test_runs_map_file_frames_to_run_frames():
     assert _runs([]) == []
 
 
+def test_frame_range_and_segments_pick_files_and_their_calibration_file():
+    from types import SimpleNamespace
+
+    from probixi.batch import _in_range, _segments
+
+    entries = {f"f{k}": [(SimpleNamespace(n_frames=10), 10 * k)] for k in range(4)}
+    chosen = _in_range(entries, (15, 32))
+    assert list(chosen) == ["f1", "f2", "f3"]
+    assert chosen["f1"] == list(range(15, 20)) and chosen["f3"] == [30, 31]
+    assert list(_in_range(entries, None)) == ["f0", "f1", "f2", "f3"]
+    # segments of 20 frames: a file takes the segment of its first frame in range
+    seg = _segments(chosen, 20)
+    assert seg == {"f1": (0, "f1"), "f2": (20, "f2"), "f3": (20, "f2")}
+    assert set(_segments(chosen, None).values()) == {(0, "f1")}
+
+
 def test_partly_filtered_chunk_is_unsupported():
     from probixi.io._compressed import Layout, Unsupported, _stored_raw
 
