@@ -39,10 +39,11 @@ jobs:
         uv pip install -e ".[dev]"
 
     - name: Test with pytest
+      timeout-minutes: 10
       env:
         OMP_WAIT_POLICY: passive  # spinning threads crawl on a busy runner
       run: |
-        uv run --no-sync pytest tests/ -v --cov=probixi --cov-report=xml
+        uv run --no-sync pytest tests/ -v --cov=probixi --cov-report=xml -o faulthandler_timeout=120
 
     - name: Upload coverage reports to Codecov
       uses: codecov/codecov-action@v7
