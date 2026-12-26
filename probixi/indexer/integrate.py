@@ -152,7 +152,7 @@ def radius_by_shell(
     k_max, z_min = SHELL_K_MAX, SHELL_Z_MIN
     n_ring = _ring_pixel_counts(sums.shape[1] - 1, sums.device)
     out, r = [], float(base)
-    for s, c, sq in zip(sums.double(), counts.double(), squares.double()):
+    for s, c, sq in zip(sums, counts, squares):
         p = s / c.clamp_min(1.0)
         se2 = (sq / c.clamp_min(1.0) - p * p).clamp_min(0.0) / c.clamp_min(1.0)
         p = p - p[k_max + 2 :].mean()  # baseline from the rings beyond k_max + 1

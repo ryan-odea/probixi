@@ -252,8 +252,8 @@ def _stack_energies(
         node = f.get(e_path)
         if not isinstance(node, h5py.Dataset) or node.size != n_frames:
             return None
-        values = np.asarray(node[()], dtype=np.float64).ravel() * to_ev
-    return [float(v) for v in values]
+        values = np.asarray(node[()]).ravel()
+    return [float(v) * to_ev for v in values]
 
 
 def _scan_events(path: Path, pattern: str, geometry: Geometry) -> H5Info:

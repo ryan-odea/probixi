@@ -746,22 +746,30 @@ class DuckDBOffloader(_StreamWriter):
                 )
             )
             extras = _reflection_extras(result)
-            extras = np.array(extras) if extras else np.full((3, pos.shape[1]), np.nan)
+            extras = (
+                np.array(extras)
+                if extras
+                else np.full((3, pos.shape[1]), np.nan, dtype=np.float32)
+            )
             flags = _reflection_flags(result)
-            flags = np.array(flags) if flags else np.full((2, pos.shape[1]), np.nan)
+            flags = (
+                np.array(flags)
+                if flags
+                else np.full((2, pos.shape[1]), np.nan, dtype=np.float32)
+            )
             model = np.array(
                 [
                     _nan_array(getattr(result, name, None), pos.shape[1])
                     for name in ("predicted_model_var", "predicted_model_var_photon")
                 ],
-                dtype=np.float64,
+                dtype=np.float32,
             ).reshape(2, pos.shape[1])
             extras = np.vstack([extras, flags, model])
         else:
             indexed = _to_array(result.indexed_mask, dtype=bool)
             pos = _to_array(result.positions)[indexed].T
             hkl = _to_array(result.hkl, dtype=np.int64)[indexed].T
-            zero = np.zeros(pos.shape[1])
+            zero = np.zeros(pos.shape[1], dtype=np.float32)
             vals = np.array(
                 [
                     _to_array(result.intensities)[indexed],
@@ -770,7 +778,7 @@ class DuckDBOffloader(_StreamWriter):
                     zero,
                 ]
             )
-            extras = np.full((7, pos.shape[1]), np.nan)
+            extras = np.full((7, pos.shape[1]), np.nan, dtype=np.float32)
         # an integrated disk with no usable pixel (sigma 0) is kept, flagged
         keep = np.isfinite(vals[1])
         if result.predicted_hkl is None:
@@ -1032,14 +1040,14 @@ class DuckDBOffloader(_StreamWriter):
             start = stop + 1
 
 
-def _to_array(t, n: int = 0, dtype=np.float64) -> np.ndarray:
+def _to_array(t, n: int = 0, dtype=np.float32) -> np.ndarray:
     if t is None:
         return np.zeros(n, dtype=dtype)
     return t.detach().cpu().numpy().astype(dtype)
 
 
 def _null_box_host(boxes: dict) -> np.ndarray:
-    # a frame's null boxes as one (8, K) float64 array, rows as _NULL_BOX_COLUMNS
+    # a frame's null boxes as one (8, K) float32 array, rows as _NULL_BOX_COLUMNS
     pos = boxes["positions"]
     cols = [
         pos[:, 0],
@@ -1051,7 +1059,7 @@ def _null_box_host(boxes: dict) -> np.ndarray:
         boxes["model_var"],
         boxes["model_var_photon"],
     ]
-    return np.stack([_to_array(c).astype(np.float64).reshape(-1) for c in cols])
+    return np.stack([_to_array(c).astype(np.float32).reshape(-1) for c in cols])
 
 
 def _reflection_extras(result) -> tuple:
@@ -1066,7 +1074,7 @@ def _reflection_extras(result) -> tuple:
 
 
 def _nan_array(t, n: int) -> np.ndarray:
-    return np.full(n, np.nan) if t is None else _to_array(t)
+    return np.full(n, np.nan, dtype=np.float32) if t is None else _to_array(t)
 
 
 def _int_column(values: np.ndarray) -> tuple:
@@ -1125,8 +1133,8 @@ def fit_model_var_scale(
     gain: float,
 ) -> Optional[float]:
     # sigma^2 = k var_bg + gain max(I, 0), in ADU; the sample must carry little signal
-    im = np.asarray(intensity_model, dtype=np.float64)
-    vb = np.asarray(var_bg, dtype=np.float64)
+    im = np.asarray(intensity_model, dtype=np.float32)
+    vb = np.asarray(var_bg, dtype=np.float32)
     ok = np.isfinite(im) & np.isfinite(vb) & (vb > 0)
     im, vb = im[ok], vb[ok]
     if im.size < MODEL_VAR_MIN_OBS:

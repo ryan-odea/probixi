@@ -1899,7 +1899,7 @@ def camera_length_error(
 ) -> Optional[tuple[float, float, int]]:
     # clen error eps from radial residuals, per-crystal cell scale profiled out (Huber)
     g0 = indexer.geometry
-    bases = _panel_bases(g0, None, torch.float64)
+    bases = _panel_bases(g0, None, torch.float32)
     xs, us, ys, ids = [], [], [], []
     for c in crystals:
         sel = c.indexed_mask.cpu()
@@ -1907,9 +1907,9 @@ def camera_length_error(
             continue
         g = indexer._geometry_at(c.frame_index)
         L = float(g["clen"]) / float(g["pixel_size"])
-        S = c.hkl.cpu()[sel].double() @ c.A.cpu().double().T * float(g["wavelength"])
+        S = c.hkl.cpu()[sel].float() @ c.A.cpu().float().T * float(g["wavelength"])
         pred = S[:, :2] * (L / (S[:, 2:] + 1.0))
-        obs = _lab_xy_pixels(c.positions.cpu()[sel].double(), g, bases)
+        obs = _lab_xy_pixels(c.positions.cpu()[sel].float(), g, bases)
         rho = obs.norm(dim=-1).clamp_min(1e-9)
         dr = ((obs - pred) * obs).sum(-1) / rho
         keep = dr.abs() < _CLEN_MAX_RESIDUAL_PX

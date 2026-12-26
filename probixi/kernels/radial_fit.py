@@ -34,7 +34,7 @@ def fit_dev(
     b = tl.load(BINS + offs, mask=inside, other=-1)
     ok = inside & (b >= 0) & (b < NB)
     mean = s * tl.load(PROF + f * NB + b, mask=ok, other=0.0)
-    d = _deviance(x, mean, read, G, False)
+    d = _deviance(x, mean, read, G)
     tl.store(DMAP + f * P + offs, d * vf, mask=inside)
 
 
@@ -91,7 +91,7 @@ def fit_sums(
         rb = tl.load(PROF + f * NB + b, mask=ok, other=0.0)
         mean = s * rb
         var = _cmin(read + G * _cmin(mean, 0.0), 1e-12)
-        d = _deviance(x, mean, read, G, False)
+        d = _deviance(x, mean, read, G)
         wgt = vf * tl.where(d > K, tl.div_rn(K, _cmin(d, 1e-12)), 1.0)
         e = x - mean
         if LAST:
@@ -210,11 +210,8 @@ def run_fit_pass(
                         blocks,
                         f0,
                         G,
-                        0.0,
                         huber_k,
-                        0.0,
                         MODE=mode,
-                        F64=False,
                         AGG=True,
                         BLOCK=_BLOCK,
                         **opts,
@@ -225,7 +222,6 @@ def run_fit_pass(
                     NB,
                     B * NB,
                     MODE=mode,
-                    F64=False,
                     BLOCK=_BLOCK,
                     **opts,
                 )

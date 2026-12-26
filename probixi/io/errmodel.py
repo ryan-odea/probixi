@@ -114,7 +114,7 @@ def _score(im, bg, var, gain) -> dict:
 
 
 def _boxes(conn) -> Optional[dict]:
-    # the spot-free boxes with a model variance, as float64 / int64 arrays
+    # the spot-free boxes with a model variance, as float32 / int64 arrays
     tables = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
     if "null_boxes" not in tables:
         return None
@@ -123,7 +123,7 @@ def _boxes(conn) -> Optional[dict]:
                coalesce(n_masked, 0) AS n_masked
         FROM null_boxes WHERE model_var > 0 AND excess IS NOT NULL AND n_pixels > 0
         """).fetchnumpy()
-    out = {k: np.asarray(rows[k], dtype=np.float64) for k in ("y", "a", "ap")}
+    out = {k: np.asarray(rows[k], dtype=np.float32) for k in ("y", "a", "ap")}
     out["ap"] = np.clip(np.nan_to_num(out["ap"], nan=0.0), 0.0, out["a"])
     out.update({k: np.asarray(rows[k]).astype(np.int64) for k in ("n_pix", "n_masked")})
     return out
@@ -290,7 +290,7 @@ def _scatter(conn, boxes, factor_a, err_b, alpha, offset) -> dict:
         if ref["im"].size >= MODEL_VAR_MIN_OBS:
             break
     if ref is not None and ref["im"].size:
-        im, bg, v = (np.asarray(ref[k], dtype=np.float64) for k in ("im", "bg", "v"))
+        im, bg, v = (np.asarray(ref[k], dtype=np.float32) for k in ("im", "bg", "v"))
         out["past_limit"] = _score(im, bg, v, err_b)
     return out
 

@@ -67,11 +67,6 @@ def _photon_transfer(level: Tensor, var: Tensor) -> float:
     return float((var / level.clamp_min(1e-12)).median().clamp_min(1e-6))
 
 
-def _wide(device) -> torch.dtype:
-    # dtype of the accumulated sums: MPS has no float64
-    return torch.float32 if torch.device(device).type == "mps" else torch.float64
-
-
 @dataclass
 class RadialFit:
     # one file's fit; pixel_var_inflation: frozen per-pixel variance over the model's
@@ -151,26 +146,28 @@ class FrameRadialNoise(NoiseModel):
         if len(dark) < DARK_MIN:
             return None
         valid = self.valid_mask.flatten()
-        f64 = _wide(valid.device)
 
-        def moments(centre=None, limit=None):
-            n = torch.zeros(valid.shape, dtype=f64, device=valid.device)
+        def moments(centre, limit=None):
+            # sums of the distance to `centre`: small numbers, so none cancel
+            n = torch.zeros_like(centre)
             sx, sxx = torch.zeros_like(n), torch.zeros_like(n)
             for lo in range(0, len(dark), batch):
                 x, ok = frames(dark[lo : lo + batch])
-                x = x.flatten(1).to(f64)
+                d = x.flatten(1).to(n) - centre
                 ok = ok.flatten(1) & valid
-                if centre is not None:
-                    ok &= (x - centre).abs() <= limit
-                x = torch.where(ok, x, 0.0)
+                if limit is not None:
+                    ok &= d.abs() <= limit
+                d = torch.where(ok, d, 0.0)
                 n += ok.sum(0)
-                sx += x.sum(0)
-                sxx += (x * x).sum(0)
-            mean = sx / n.clamp_min(1.0)
-            var = ((sxx - n * mean * mean) / (n - 1.0).clamp_min(1.0)).clamp_min(0.0)
-            return n, mean, var
+                sx += d.sum(0)
+                sxx += (d * d).sum(0)
+            off = sx / n.clamp_min(1.0)
+            var = ((sxx - n * off * off) / (n - 1.0).clamp_min(1.0)).clamp_min(0.0)
+            return n, centre + off, var
 
-        _, mean, var = moments()
+        x, ok = frames(dark[:1])
+        first = torch.where(ok, x, 0.0).flatten().to(torch.float32)
+        _, mean, var = moments(first)
         # the margin keeps a pixel whose dark values are all equal (var 0)
         n, _, var = moments(mean, DARK_CLIP * var.sqrt() + 1e-6 * (1.0 + mean.abs()))
         df = (n - 1.0).clamp_min(0.0)
@@ -212,9 +209,9 @@ class FrameRadialNoise(NoiseModel):
         bins = self.rotational.bin_idx.flatten()
         n_bins = int(bins.max()) + 1
         dev = bins.device
-        f32, f64 = torch.float32, _wide(dev)
+        f32 = torch.float32
         valid = self.valid_mask.flatten()
-        vf64 = valid.to(f64)
+        vf = valid.to(f32)
         use = [i for i in range(n_frames) if i not in skip]
         if len(use) > FIT_FRAMES:
             picks = {
@@ -230,20 +227,20 @@ class FrameRadialNoise(NoiseModel):
                 yield idx, frames(idx).flatten(1).to(f32)
 
         def ring_pixels_of(mask: Tensor) -> Tensor:
-            return torch.zeros(n_bins, dtype=f64, device=dev).index_add_(
-                0, bins, mask.to(f64)
+            return torch.zeros(n_bins, dtype=f32, device=dev).index_add_(
+                0, bins, mask.to(f32)
             )
 
         # seed: response and noise from the trimmed reference
-        c = centre.flatten().to(f64)
-        cring = torch.zeros(n_bins, dtype=f64, device=dev).index_add_(0, bins, c * vf64)
+        c = centre.flatten().to(f32)
+        cring = torch.zeros(n_bins, dtype=f32, device=dev).index_add_(0, bins, c * vf)
         cring = cring / ring_pixels_of(valid).clamp_min(1.0)
         s = torch.where(cring[bins] > 0, c / cring[bins].clamp_min(1e-30), 0.0)
         # the reference spread holds the frame-to-frame changes too: a generous seed
-        v0 = spread.flatten().to(f64) ** 2
+        v0 = spread.flatten().to(f32) ** 2
         seed = valid & (c > 0) & (v0 > 0)
         g = _photon_transfer(c[seed], v0[seed]) if gain is None else float(gain)
-        dark_read = None if dark is None else dark.read.to(device=dev, dtype=f64)
+        dark_read = None if dark is None else dark.read.to(device=dev, dtype=f32)
         read = (v0 - g * c).clamp_min(0.0) if dark_read is None else dark_read
         ring_pixels = ring_pixels_of(valid & (s > 0))
         if getattr(self, "_reference_profile", None) is None:
@@ -259,16 +256,16 @@ class FrameRadialNoise(NoiseModel):
             ring_pixels=ring_pixels,
         )
         hot = torch.zeros_like(valid)
-        R = torch.zeros((n_frames, n_bins), dtype=f64, device=dev)
+        R = torch.zeros((n_frames, n_bins), dtype=f32, device=dev)
         keys = ("num", "den", "w", "ee", "mu", "x", "xx")
         for step in range(steps):
             last = step == steps - 1
-            total = torch.zeros((len(keys), vf64.numel()), dtype=f64, device=dev)
+            total = torch.zeros((len(keys), vf.numel()), dtype=f32, device=dev)
             S = dict(zip(keys, total.unbind(0)))
             fitmask = valid & ~hot & (p["s"] > S_MIN)
             if last:
-                L = {k: torch.zeros_like(vf64) for k in ("l", "ll", "lv", "lone", "k")}
-                rho = torch.zeros((len(_CORR_OFFSETS), 4), dtype=f64, device=dev)
+                L = {k: torch.zeros_like(vf) for k in ("l", "ll", "lv", "lone", "k")}
+                rho = torch.zeros((len(_CORR_OFFSETS), 4), dtype=f32, device=dev)
             for idx, x in batches():
                 # the batch's ring profiles and sums into the pass's totals
                 prof_b, sums_b, lone_b, local_b, rho_b = _run_fit_pass(
@@ -284,21 +281,21 @@ class FrameRadialNoise(NoiseModel):
                     pid,
                     last,
                 )
-                R[idx] = prof_b.to(f64)
-                total += sums_b.to(f64)
+                R[idx] = prof_b
+                total += sums_b
                 if last:
-                    L["lone"] += lone_b.to(f64)
-                    L["l"] += local_b[0].to(f64)
-                    L["ll"] += local_b[1].to(f64)
-                    L["lv"] += local_b[2].to(f64)
+                    L["lone"] += lone_b
+                    L["l"] += local_b[0]
+                    L["ll"] += local_b[1]
+                    L["lv"] += local_b[2]
                     L["k"] += len(idx)
                     # neighbour correlations of the background residual, same panel only
-                    rho += rho_b.to(f64)
+                    rho += rho_b
             # Fisher step for s, then the variance from the second moment
             step_s = torch.where(
                 S["den"] > 0, S["num"] / S["den"].clamp_min(1e-30), 0.0
             )
-            s = (p["s"].to(f64) + step_s).clamp_min(0.0)
+            s = (p["s"] + step_s).clamp_min(0.0)
             n = S["w"].clamp_min(1.0)
             v = S["ee"] / n
             level = S["mu"] / n
@@ -311,8 +308,8 @@ class FrameRadialNoise(NoiseModel):
                 if gain is None:
                     g = self._gain_through(level[live], v[live], read[live], p["gain"])
             ring_pixels = ring_pixels_of(live)
-            ring_info = torch.zeros(n_bins, dtype=f64, device=dev).index_add_(
-                0, bins, (s * s) * live.to(f64)
+            ring_info = torch.zeros(n_bins, dtype=f32, device=dev).index_add_(
+                0, bins, (s * s) * live.to(f32)
             )
             p.update(
                 ring_info=ring_info,
@@ -364,7 +361,7 @@ class FrameRadialNoise(NoiseModel):
             inflation,
             int(hot.sum()),
             float(p["weight"][ok].median()),
-            float((p["weight"][ok] > 0.5).to(f64).mean()),
+            float((p["weight"][ok] > 0.5).to(f32).mean()),
             {f"{dy},{dx}": round(r, 4) for (dy, dx), r in corr.items()},
             kappa_inf,
             0 if dark is None else dark.n_frames,
@@ -375,8 +372,6 @@ class FrameRadialNoise(NoiseModel):
         level: Tensor, var: Tensor, read: Tensor, g0: float, iters: int = 4
     ) -> float:
         # G of var = read + G level with r known per pixel: WLS, weights 1 / var^2
-        f64 = _wide(level.device)
-        level, var, read = level.to(f64), var.to(f64), read.to(f64)
         g = float(g0)
         for _ in range(iters):
             w = 1.0 / (read + g * level).clamp_min(1e-12) ** 2
@@ -455,7 +450,7 @@ class FrameRadialNoise(NoiseModel):
         key = (kernel.data_ptr(), tuple(kernel.shape))
         if key in cache:
             return cache[key]
-        k = kernel.detach().reshape(kernel.shape[-2:]).to("cpu", torch.float64)
+        k = kernel.detach().reshape(kernel.shape[-2:]).to("cpu", torch.float32)
         h, w = k.shape
         energy = float((k * k).sum())
         total = 1.0
@@ -661,7 +656,7 @@ def _run_frame_background(
     # per-frame model of a stack: ring profile, mean with local term, variance, level
     supported = (
         x.is_cuda
-        and x.dtype in (torch.float32, torch.float64)
+        and x.dtype == torch.float32
         and not any(
             t.requires_grad
             for t in (x, s, read, cap, ring_info, weight, reference_profile)

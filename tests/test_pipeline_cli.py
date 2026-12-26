@@ -207,6 +207,37 @@ def test_radial_stream_fits_on_a_random_draw_and_models_each_frame(
     assert matched >= int(0.7 * truth.positions.shape[0])
 
 
+@pytest.mark.parametrize("radial", [True, False])
+def test_no_tensor_is_double_precision(run_files, geom_path, radial):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    doubles = set()
+
+    class Watch(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            for t in out if isinstance(out, (tuple, list)) else (out,):
+                if isinstance(t, torch.Tensor) and t.dtype == torch.float64:
+                    doubles.add(str(func))
+            return out
+
+    lst_path, _, _ = run_files
+    with Watch():
+        px = Probixi(
+            list_file=lst_path,
+            geometry_file=geom_path,
+            cell_file=CELL_FIXTURE,
+            seed=SEED,
+            refine=REFINE,
+            warmup_frames=4,
+            radial_noise=radial,
+        )
+        px.calibrate(n_seed=N_NOISE, target_noise_peaks=5.0)
+        frames = px.frames(start=N_NOISE, stop=N_NOISE + N_PLANTED)
+        px.index_frame_stream(frames, start_index=N_NOISE).collect()
+    assert not doubles
+
+
 def test_radial_calibration_survives_torch_save(tmp_path, run_files, geom_path):
     # multi-GPU ranks load the calibrated pipeline from a torch.save file
     lst_path, _, _ = run_files

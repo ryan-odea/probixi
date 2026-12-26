@@ -62,8 +62,6 @@ def test_runs_map_file_frames_to_run_frames():
 
 
 def test_frame_range_and_segments_pick_files_and_their_calibration_file():
-    from types import SimpleNamespace
-
     from probixi.batch import _in_range, _segments
 
     entries = {f"f{k}": [(SimpleNamespace(n_frames=10), 10 * k)] for k in range(4)}
@@ -103,15 +101,30 @@ def test_null_scale_ignores_far_negative_values():
     assert _empirical_null_central_matching(t)[1] == pytest.approx(1.0, abs=0.02)
 
 
-def test_radial_fit_in_single_precision_matches_double(monkeypatch):
-    # the Mac GPU has no float64: its sums are single precision
-    import probixi.peakfinding.noise.radial_frame as rf
+@pytest.mark.parametrize(
+    "dtype", [torch.uint32, torch.int32, torch.uint64, torch.uint16]
+)
+def test_flags_of_integer_frames_are_exact(dtype):
+    from probixi.peakfinding.noise.model import flag_regions, value_ok
 
-    assert rf._wide("mps") == torch.float32 and rf._wide("cpu") == torch.float64
-    g = torch.Generator().manual_seed(0)
-    level = torch.rand(20_000, generator=g) * 50 + 5
-    want = rf._photon_transfer(level.double(), 2.0 * level.double())
-    assert rf._photon_transfer(level, 2.0 * level) == pytest.approx(want, rel=1e-4)
+    top = torch.iinfo(dtype).max
+    values = [0, 7, 8, top - 2, top - 1, top]
+    frame = torch.from_numpy(
+        np.array(values, dtype=str(dtype).removeprefix("torch.")).reshape(1, -1)
+    )
+    everywhere = (slice(None), slice(None))
+    for key, limit, ok in [
+        ("flag_morethan", 7.5, [v <= 7.5 for v in values]),
+        ("flag_lessthan", 7.5, [v >= 7.5 for v in values]),
+        ("flag_equal", 7, [v != 7 for v in values]),
+        ("flag_equal", 7.5, [True] * 6),
+        ("flag_morethan", float("inf"), [True] * 6),
+    ]:
+        region = flag_regions([(*everywhere, key, limit)], (1, 6))
+        assert value_ok(frame, region)[0].tolist() == ok, (key, limit)
+    if dtype != torch.uint64:  # neighbours past 2^24, one value in single precision
+        region = flag_regions([(*everywhere, "flag_morethan", float(top - 2))], (1, 6))
+        assert value_ok(frame, region)[0].tolist() == [True] * 4 + [False] * 2
 
 
 @pytest.mark.parametrize("keep", [None, 5, 0])

@@ -263,12 +263,9 @@ def binned_line(
     level: Tensor, var: Tensor, n_bins: int = 24, min_bin_pixels: int = 500
 ):
     # var = a + b level through quantile-bin medians: (a, b, xs, ys), None below 2 bins
-    edges = torch.unique(
-        torch.quantile(
-            level,
-            torch.linspace(0, 1, n_bins + 1, dtype=level.dtype, device=level.device),
-        )
-    )
+    # edges at sorted ranks: torch.quantile works in double and takes 2^24 values at most
+    ranks = [i * (level.numel() - 1) // n_bins for i in range(n_bins + 1)]
+    edges = torch.unique(level.sort().values[ranks])
     xs, ys = [], []
     for i in range(len(edges) - 1):
         lo, hi = edges[i], edges[i + 1]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import weakref
 from typing import Iterable, Literal, Optional
 
@@ -36,10 +37,31 @@ def flag_regions(
     return [(out, key, value) for (key, value), out in outside.items()]
 
 
+def _integer_limit(key: str, value: float, top: int) -> Optional[int]:
+    # integer whose FLAG_TESTS result is that of `value`; None where no pixel can fail
+    if not math.isfinite(value):
+        return None
+    if key == "flag_equal":
+        return min(int(value), top + 1) if value == int(value) else None
+    limit = math.ceil(value) if key == "flag_lessthan" else math.floor(value)
+    return max(-top, min(limit, top))
+
+
 def value_ok(frame: Tensor, regions: list[tuple[Tensor, str, float]]) -> Tensor:
     ok = torch.ones_like(frame, dtype=torch.bool)
+    whole = not frame.is_floating_point()
+    if whole:
+        # exact: single precision merges neighbouring values past 2^24
+        unsigned = frame.dtype == torch.uint64
+        wide = torch.iinfo(frame.dtype).bits > 16
+        frame = frame.to(torch.int64 if wide else torch.int32)
+        top = torch.iinfo(frame.dtype).max - 1
+        if unsigned:  # past 2^63 - 1 the values wrap below 0
+            frame = torch.where(frame < 0, top + 1, frame)
     for outside, key, value in regions:
-        ok &= FLAG_TESTS[key](frame, value) | outside
+        limit = _integer_limit(key, value, top) if whole else value
+        if limit is not None:
+            ok &= FLAG_TESTS[key](frame, limit) | outside
     return ok
 
 
