@@ -71,7 +71,7 @@ Under $H_0$ the numerator has variance $\sum_j u_{s,j}^2 m_{i+j}^2 = \sum_j u_{s
 
 ## The threshold from a noise budget
 
-Each $T_s$ has unit variance, but $T$ is not standard normal. The maximum over widths shifts its location upward, and the template correlates neighbouring values, which fattens the right tail. Both effects depend on the detector and the mask. `probixi` measures the null on the seed frames instead, taking $\mu_0$ as the median of the pooled $T$ and $\sigma_0$ from the values below the median reflected about it. Peak pixels lie in the right tail and enter neither estimate.
+Each $T_s$ has unit variance, but $T$ is not standard normal. The maximum over widths shifts its location upward, and the template correlates neighbouring values, which fattens the right tail. Both effects depend on the detector and the mask. `probixi` measures the null on the seed frames instead, taking $\mu_0$ as the median of the pooled $T$ and $\sigma_0$ as 1.4826 times the median distance below it of the values under the median. Peak pixels lie in the right tail and enter neither estimate, and a few far-negative values, where the background model overshoots, cannot inflate $\sigma_0$: on one C1C2 run a standard deviation of the reflected lower half gave $\sigma_0 \approx 490$ instead of about 1, called hit frames quiet, and capped the threshold.
 
 A seed frame is quiet when its largest $T$ falls below
 

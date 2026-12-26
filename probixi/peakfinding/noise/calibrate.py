@@ -281,8 +281,9 @@ def binned_line(
     if len(xs) < 2:
         return None
     x, y = torch.stack(xs), torch.stack(ys)
-    A = torch.stack([torch.ones_like(x), x], dim=1)
-    a, b = torch.linalg.lstsq(A, y.unsqueeze(1)).solution.squeeze(1).tolist()
+    # on the CPU: a handful of points, and MPS may lack the solver
+    A = torch.stack([torch.ones_like(x), x], dim=1).cpu()
+    a, b = torch.linalg.lstsq(A, y.unsqueeze(1).cpu()).solution.squeeze(1).tolist()
     return a, b, x, y
 
 
@@ -470,13 +471,12 @@ class ThresholdCalibration:
 
 
 def _empirical_null_central_matching(t_body: Tensor) -> tuple[float, float]:
-    # median and reflected lower half: peaks in the right tail enter neither
+    # median and the lower half's MAD: right-tail peaks and far-negative values enter neither
     mu0 = float(torch.median(t_body))
     left = t_body[t_body < mu0]
     if left.numel() == 0:
         return mu0, 1.0
-    reflected = torch.cat([left, 2 * mu0 - left])
-    sigma0 = float(reflected.std(unbiased=False).clamp_min(1e-6))
+    sigma0 = float((1.4826 * torch.median(mu0 - left)).clamp_min(1e-6))
     return mu0, sigma0
 
 

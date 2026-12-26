@@ -85,3 +85,28 @@ def test_partly_filtered_chunk_is_unsupported():
         _stored_raw(layout, 10, 0b01)
     with pytest.raises(Unsupported):
         _stored_raw(layout, 0, 0)
+
+
+def test_null_scale_ignores_far_negative_values():
+    from probixi.peakfinding.noise.calibrate import _empirical_null_central_matching
+
+    g = torch.Generator().manual_seed(0)
+    t = torch.randn(200_000, generator=g) + 0.3
+    mu0, sigma0 = _empirical_null_central_matching(t)
+    assert mu0 == pytest.approx(0.3, abs=0.01) and sigma0 == pytest.approx(
+        1.0, abs=0.02
+    )
+    # 0.1% of values far below, as where the background model overshoots
+    t[:200] = -5e5
+    assert _empirical_null_central_matching(t)[1] == pytest.approx(1.0, abs=0.02)
+
+
+def test_radial_fit_in_single_precision_matches_double(monkeypatch):
+    # the Mac GPU has no float64: its sums are single precision
+    import probixi.peakfinding.noise.radial_frame as rf
+
+    assert rf._wide("mps") == torch.float32 and rf._wide("cpu") == torch.float64
+    g = torch.Generator().manual_seed(0)
+    level = torch.rand(20_000, generator=g) * 50 + 5
+    want = rf._photon_transfer(level.double(), 2.0 * level.double())
+    assert rf._photon_transfer(level, 2.0 * level) == pytest.approx(want, rel=1e-4)
