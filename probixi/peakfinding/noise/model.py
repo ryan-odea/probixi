@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import math
-import weakref
 from typing import Iterable, Literal, Optional
 
 import torch
@@ -37,31 +35,10 @@ def flag_regions(
     return [(out, key, value) for (key, value), out in outside.items()]
 
 
-def _integer_limit(key: str, value: float, top: int) -> Optional[int]:
-    # integer whose FLAG_TESTS result is that of `value`; None where no pixel can fail
-    if not math.isfinite(value):
-        return None
-    if key == "flag_equal":
-        return min(int(value), top + 1) if value == int(value) else None
-    limit = math.ceil(value) if key == "flag_lessthan" else math.floor(value)
-    return max(-top, min(limit, top))
-
-
 def value_ok(frame: Tensor, regions: list[tuple[Tensor, str, float]]) -> Tensor:
     ok = torch.ones_like(frame, dtype=torch.bool)
-    whole = not frame.is_floating_point()
-    if whole:
-        # exact: single precision merges neighbouring values past 2^24
-        unsigned = frame.dtype == torch.uint64
-        wide = torch.iinfo(frame.dtype).bits > 16
-        frame = frame.to(torch.int64 if wide else torch.int32)
-        top = torch.iinfo(frame.dtype).max - 1
-        if unsigned:  # past 2^63 - 1 the values wrap below 0
-            frame = torch.where(frame < 0, top + 1, frame)
     for outside, key, value in regions:
-        limit = _integer_limit(key, value, top) if whole else value
-        if limit is not None:
-            ok &= FLAG_TESTS[key](frame, limit) | outside
+        ok &= FLAG_TESTS[key](frame, value) | outside
     return ok
 
 
@@ -325,35 +302,21 @@ class NoiseModel(nn.Module):
             and p.M2_.is_contiguous()
         )
 
-    # True for a model whose prediction depends on the frame being scored
+    # True for a model that predicts each frame's own background (FrameRadialNoise)
     per_frame = False
-    # per-pixel fill for missing or flagged values at load (batch.fit_batch)
+    # per-pixel value a fitted file's missing and flagged pixels take
     frame_fill: Optional[Tensor] = None
 
-    def observe(self, frame: Tensor) -> None:
-        # adapt the prediction to the frame before it is scored; a per-frame model overrides
-        return
+    def mf_scale(self, kernel: Tensor) -> float:
+        # sd of a unit-variance background's response to a normalised filter
+        return 1.0
 
-    def __getstate__(self):
-        # masks remembered at load are weak references that belong to this process
-        return {k: v for k, v in self.__dict__.items() if k != "_cleaned"}
-
-    def remember_cleaned(self, frames: Iterable[Tensor], ok: Iterable[Tensor]) -> None:
-        # frames cleaned at load and their masks, which clean returns instead of re-testing
-        self._cleaned = [(weakref.ref(f), k) for f, k in zip(frames, ok)]
-
-    def _cleaned_ok(self, frame: Tensor) -> Optional[Tensor]:
-        for ref, ok in getattr(self, "_cleaned", ()):
-            if ref() is frame:
-                return ok
-        return None
+    def usable(self, x: Tensor) -> Tensor:
+        # pixels of x (..., H, W) that are finite and pass the geometry's flags
+        return torch.isfinite(x) & value_ok(x, self.value_regions)
 
     @torch.no_grad()
     def clean(self, frame: Tensor) -> tuple[Tensor, Optional[Tensor]]:
-        self.observe(frame)
-        cached = self._cleaned_ok(frame)
-        if cached is not None:
-            return frame, cached
         if not self.value_regions:
             return frame, None
         frame = frame.to(self.pixel.mean_)

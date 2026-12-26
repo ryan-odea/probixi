@@ -589,23 +589,88 @@ def test_cli_indexing_run_writes_duckdb(tmp_path, run_files, geom_path):
         conn.close()
 
 
-@pytest.mark.cuda
-def test_cli_reads_file_by_file_by_default(tmp_path, run_files, geom_path):
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA unavailable")
-    duckdb = pytest.importorskip("duckdb")
-    lst_path, _, _ = run_files
-    out = tmp_path / "indexed.duckdb"
-    args = ["-i", str(lst_path), "-g", str(geom_path), "-p", str(CELL_FIXTURE), "-o", str(out),
-            "--device", "cuda", "--seed-frames", str(N_NOISE), "--warmup-frames", "4"]  # fmt: skip
-    result = CliRunner().invoke(cli.main, args)
+@pytest.fixture(scope="module")
+def two_files(tmp_path_factory, geom_path, pipeline_cell, planted_U):
+    # two files of one run, the second twice as bright, each with one planted frame
+    geom = read_geometry(geom_path).to_dict()
+    root = tmp_path_factory.mktemp("files")
+    paths = []
+    for k in range(2):
+        frame, _ = sim.simulate_indexable_frame(
+            geom,
+            pipeline_cell,
+            planted_U,
+            peak_intensity=PEAK_INTENSITY,
+            psf_sigma=PSF_SIGMA,
+            seed=k + 1,
+        )
+        noise = sim.simulate_noise_frames((DET, DET), N_NOISE, seed=100 + k)
+        frames = (k + 1) * np.concatenate([noise, frame[None]])
+        paths.append(sim.write_run(root / str(k), frames)[0])
+    lst = root / "run.lst"
+    lst.write_text("".join(f"{p}\n" for p in paths))
+    return lst
+
+
+def _by_file(lst_path, geom_path) -> Probixi:
+    return Probixi(
+        list_file=lst_path,
+        geometry_file=geom_path,
+        cell_file=CELL_FIXTURE,
+        seed=SEED,
+        refine=REFINE,
+        warmup_frames=4,
+        radial_noise=True,
+        by_file=True,
+    )
+
+
+def test_by_file_fits_each_file_and_calibrates_on_the_first(
+    two_files, geom_path, monkeypatch
+):
+    monkeypatch.setattr("probixi.probixi.MIN_FILE_FRAMES", 1)
+    n = N_NOISE + 1
+    px = _by_file(two_files, geom_path)
+    assert px._file_spans() == [(0, n), (n, 2 * n)]
+    px.calibrate(n_seed=N_NOISE, target_noise_peaks=5.0)
+    first = px.noise.gain
+    results = px.index_frame_stream(range(3, 2 * n)).collect()
+    assert [r.frame_index for r in results] == list(range(3, 2 * n))
+    assert {r.frame_index for r in results if r.crystals} == {n - 1, 2 * n - 1}
+    # the second file has a fit of its own: doubled frames have a doubled gain
+    assert px.noise.gain == pytest.approx(2 * first, rel=0.2)
+    # a file's frames score alike whatever came before it
+    again = px.index_frame_stream(range(n, 2 * n)).collect()
+    for a, b in zip(again, results[-n:]):
+        assert a.n_peaks == b.n_peaks
+
+    calibrated = []
+    monkeypatch.setattr(
+        px,
+        "_recalibrate",
+        lambda *a: calibrated.append(a) or setattr(px, "_calibration_boundary", a[0]),
+    )
+    px.peak_stream(range(0, 2 * n), recalibrate_every=n).count()
+    assert calibrated == [(n, (n, 2 * n))]
+
+
+def test_by_file_takes_small_files_together(two_files, geom_path):
+    assert _by_file(two_files, geom_path)._file_spans() == [(0, 2 * (N_NOISE + 1))]
+
+
+@pytest.mark.parametrize("extra", [(), ("--random-read",)])
+def test_cli_passes_the_reading_mode_to_every_worker(
+    tmp_path, two_files, geom_path, monkeypatch, extra
+):
+    import probixi.tools.multigpu as multigpu
+
+    seen = {}
+    monkeypatch.setattr(multigpu, "run_data_parallel", lambda *a, **k: seen.update(k))
+    result = _cli_run(
+        tmp_path / "o.duckdb", two_files, geom_path, "--devices", "cpu,cpu", *extra
+    )
     assert result.exit_code == 0, result.output
-    assert "File by file" in result.output
-    conn = duckdb.connect(str(out), read_only=True)
-    try:
-        assert conn.execute("SELECT COUNT(*) FROM crystals").fetchone()[0] >= N_PLANTED
-    finally:
-        conn.close()
+    assert seen["by_file"] is (not extra) and seen["radial_noise"] is True
 
 
 def test_cli_peaks_only_writes_duckdb(tmp_path, run_files, geom_path):

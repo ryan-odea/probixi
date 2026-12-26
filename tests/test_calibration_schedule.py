@@ -16,7 +16,7 @@ def test_calibration_boundaries_ignore_batches_and_worker_start(monkeypatch):
         calls, thresholds = [], []
 
         def calibrate(boundary, end):
-            assert end == boundary + 4
+            assert end == (boundary, boundary + 4)
             calls.append(boundary)
             p._calibration_boundary = boundary
             p.threshold_calibration = SimpleNamespace(threshold=5.0 + boundary)
@@ -81,7 +81,7 @@ def test_fresh_calibration_keeps_scale_reference(monkeypatch):
     monkeypatch.setattr(p, "frames", frames)
     monkeypatch.setattr(p, "calibrate", calibrate)
     p._calibration_options["n_seed"] = 4  # clipped to the run's last frame
-    p._recalibrate(8, 12)
+    p._recalibrate(8, (8, 12))
     assert requested == [(8, 10)]
     assert p._noise is not old_noise
     assert p._scale_ref is reference

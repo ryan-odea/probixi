@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-import weakref
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Callable, Iterable, Iterator, Literal, Optional
@@ -28,7 +27,6 @@ from .neighborhood import (
     mask_denominator,
     matched_filter_denominator,
     matched_filter_z,
-    matched_filter_z_stack,
     smooth_logits,
     smooth_logits_batch,
 )
@@ -359,8 +357,10 @@ class PeakFinder:
         if self._den_key != mkey or self._smooth_den is None:
             self._smooth_den = mask_denominator(cache["mask"], self._kernel)
             if self.matched_filter:
+                # correlated neighbours widen the background's filter response
                 self._mf_bank_den = [
                     matched_filter_denominator(cache["mask"], k)
+                    * self.noise.mf_scale(k) ** 2
                     for k in self._mf_kernels
                 ]
             self._annulus_count = annulus_count(
@@ -379,6 +379,8 @@ class PeakFinder:
         # Per-frame (mean, var) after the local-annulus and flux corrections
         mean0 = pred["mean"]
         var0 = pred["var"].clamp_min(1e-12)
+        if self.noise.per_frame:  # the model holds its own local term
+            return mean0, var0
         gain = self.noise.gain
         read_var = self.noise.read_var
         flux = self.flux_variance and gain is not None
@@ -400,12 +402,8 @@ class PeakFinder:
         return mean_eff, torch.maximum(var0, local_var)
 
     def variance_scale(self) -> float:
-        # factor of score()'s var_eff over the noise model's variance: var_scale^2 if calibrated
-        return (
-            float(self.noise.var_scale) ** 2
-            if self.combination == "calibrated"
-            else 1.0
-        )
+        # the score's variance over the noise model's
+        return self.noise.var_scale**2 if self.combination == "calibrated" else 1.0
 
     @torch.no_grad()
     def _mf_scale_max(self, z: Tensor, mask: Tensor) -> Tensor:
@@ -415,9 +413,6 @@ class PeakFinder:
         dens = self._mf_bank_den or [None] * len(self._mf_kernels)
         for k, den in zip(self._mf_kernels, dens):
             t = matched_filter_z(z, k, mask, den=den, zm=zm)
-            if self.noise.per_frame:
-                # correlated neighbours widen the filter's background response
-                t = t / self.noise.mf_scale(k)
             stat = t if stat is None else torch.maximum(stat, t)
         assert stat is not None, "matched filter requires at least one kernel scale"
         return stat
@@ -455,7 +450,6 @@ class PeakFinder:
             and [k.shape[0] for k in self._mf_kernels]
             == sorted(k.shape[0] for k in self._mf_kernels)
             and min(frame.shape) > self._kernel.shape[-1] // 2
-            and not self.noise.per_frame
         )
         kernel = select("score", supported)
         if kernel is not None:
@@ -466,11 +460,7 @@ class PeakFinder:
             return self._kernel_score(frame)
         pred = self._pred()
         frame = frame.to(pred["mean"])
-        if self.noise.per_frame:
-            # the frame's own background and variance; the model has its own local update
-            mean, var = pred["mean"], pred["var"].clamp_min(1e-12)
-        else:
-            mean, var = self._effective_background(frame, pred)
+        mean, var = self._effective_background(frame, pred)
         excess = frame - mean
         z = excess / var.sqrt()
         log_bf_raw = -math.log(self.kappa) + 0.5 * z * z * (
@@ -491,37 +481,8 @@ class PeakFinder:
             "var_eff": var,
         }
         if self.matched_filter:
-            cached = None
-            for ref, t in getattr(self, "_mf_cache", ()):
-                if ref() is frame:
-                    cached = t
-                    break
-            out["mf_max"] = (
-                cached if cached is not None else self._mf_scale_max(z, pred["mask"])
-            )
+            out["mf_max"] = self._mf_scale_max(z, pred["mask"])
         return out
-
-    def __getstate__(self):
-        # cached filter responses are weak references that belong to this process
-        return {k: v for k, v in self.__dict__.items() if k != "_mf_cache"}
-
-    @torch.no_grad()
-    def prepare(self, frames: Tensor, views, means: Tensor, variances: Tensor) -> None:
-        # matched-filter responses of a (B, H, W) stack under per-frame means and variances
-        if not self.matched_filter:
-            return
-        pred = self._pred()
-        mask = pred["mask"]
-        z = (frames - means.view_as(frames)) / variances.view_as(frames).clamp_min(
-            1e-12
-        ).sqrt()
-        z = torch.where(mask, z, torch.zeros_like(z))
-        dens = self._mf_bank_den or [None] * len(self._mf_kernels)
-        T = None
-        for k, den in zip(self._mf_kernels, dens):
-            t = matched_filter_z_stack(z, k, mask, den=den) / self.noise.mf_scale(k)
-            T = t if T is None else torch.maximum(T, t)
-        self._mf_cache = [(weakref.ref(v), T[i]) for i, v in enumerate(views)]
 
     @torch.no_grad()
     def score_batch(self, batch: Tensor) -> dict[str, Tensor]:

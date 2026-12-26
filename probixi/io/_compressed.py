@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from .assemble import assemble_batch
+from .metadata import open_events
 
 
 class Unsupported(ValueError):
@@ -320,20 +321,6 @@ def _chunk_info(source, i, tables):
     return info.byte_offset, info.size, info.filter_mask
 
 
-def _stored_raw(layout, size, mask):
-    # True for a chunk HDF5 stored unfiltered (every filter bit set); partial is unsupported
-    raw = mask == (1 << len(layout.filters)) - 1 and size == layout.frame_bytes
-    if size == 0 or (mask and not raw):
-        raise Unsupported("unallocated or partially filtered chunk")
-    return raw
-
-
-def _inflate(data, out):
-    from deflate import zlib_decompress
-
-    out[:] = np.frombuffer(zlib_decompress(bytes(data), len(out)), np.uint8)
-
-
 def _cpu_chunks(sources, layouts, fds, tables=None):
     kinds = set(layouts.values())
     codecs = {k.codec for k in kinds}
@@ -342,11 +329,14 @@ def _cpu_chunks(sources, layouts, fds, tables=None):
     if len(kinds) != 1 or not codecs <= {"Deflate", "LZF"}:
         return None
     layout = kinds.pop()
-    shuffled = int(layout.filters[0][0] == 2)
+    # A mask with every filter bit set means HDF5 stored the chunk unfiltered
+    skipped, shuffled = (1 << len(layout.filters)) - 1, int(layout.filters[0][0] == 2)
     chunks = []
     for source, i in sources:
         offset, size, mask = _chunk_info(source, i, tables)
-        raw = _stored_raw(layout, size, mask)
+        raw = mask == skipped and size == layout.frame_bytes
+        if size == 0 or (mask and not raw):
+            raise Unsupported("unallocated or partially filtered chunk")
         name = source.file.filename
         if name not in fds:
             fds[name] = os.open(name, os.O_RDONLY)
@@ -361,7 +351,11 @@ def _load(fd, offset, size, codec, out):
     if codec is None:
         n = os.preadv(fd, [out], offset)
     else:
-        _inflate(os.pread(fd, size, offset), out)
+        from deflate import zlib_decompress
+
+        out[:] = np.frombuffer(
+            zlib_decompress(os.pread(fd, size, offset), len(out)), np.uint8
+        )
         n = len(out)
     if n != len(out):
         raise ValueError(f"chunk at byte {offset} holds {n} of {len(out)} bytes")
@@ -397,9 +391,9 @@ class _Files(ExitStack):
         self.files, self.datasets, self.fds = {}, {}, {}
         self.callback(lambda: [os.close(fd) for fd in self.fds.values()])
 
-    def file(self, filename):
+    def file(self, filename, opener=h5py.File):
         if filename not in self.files:
-            self.files[filename] = self.enter_context(h5py.File(filename, "r"))
+            self.files[filename] = self.enter_context(opener(filename))
         return self.files[filename]
 
     def dataset(self, filename, name):
@@ -444,6 +438,8 @@ def _frame_reads(entries, chosen, ranges, strict, stack):
             sources = []
             for info, first, last in group:
                 if info.events is not None:
+                    if 2 * (last - first) > len(info.events):
+                        files.file(info.filename, open_events)
                     sources += [
                         (files.dataset(info.filename, info.dataset.replace("%", n)), 0)
                         for n in info.events[first:last]

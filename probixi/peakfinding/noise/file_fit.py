@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 import math
-import time
 from dataclasses import dataclass, field
-from typing import NamedTuple, Optional
+from typing import Optional
 
 import torch
 
-from .model import ROBUST_K, NoiseModel, value_ok
+from .model import ROBUST_K, NoiseModel
 from .radial_frame import FrameRadialNoise, RadialFit
 
-__all__ = ["BatchFit", "fit_batch", "clean"]
+__all__ = ["FileFit", "fit_file"]
 
 # Frames spread over a file whose trimmed statistics give its reference and clip
 REFERENCE_FRAMES = 64
@@ -18,152 +17,87 @@ REFERENCE_FRAMES = 64
 REFERENCE_TRIM = 0.05
 # Below this fraction of the reference level a frame is blank; below DARK_FRACTION, dark
 BLANK_FRACTION, DARK_FRACTION = 0.1, 1e-3
-# Frames decoded per GPU call
-DECODE_BATCH = 16
+# Frames per GPU call
+STACK = 16
 
 
 @dataclass
-class BatchFit:
-    # what fit_batch used: frames folded in, blank and dark frames, the clip, the radial fit
+class FileFit:
+    # what fit_file used: frames given, blank and dark ones among them, the radial fit
     n_frames: int
-    n_used: int
-    n_blank: int
-    level: float
-    seconds: float
-    ceiling: Optional[torch.Tensor] = None
     blank: list = field(default_factory=list)
-    radial: Optional[RadialFit] = None
     dark: list = field(default_factory=list)
+    radial: Optional[RadialFit] = None
 
 
-class Cleaned(NamedTuple):
-    frames: torch.Tensor
-    ok: torch.Tensor
-
-
-def clean(
-    noise: Optional[NoiseModel],
-    frames: torch.Tensor,
-    dtype: torch.dtype,
-    fill: Optional[torch.Tensor] = None,
-) -> Cleaned:
-    # a value failing the geometry's flags or not finite is missing and takes `fill`
-    if noise is None:
-        frames = frames.to(dtype)
-        return Cleaned(frames, torch.ones_like(frames, dtype=torch.bool))
-    x = frames.to(dtype)
-    ok = torch.isfinite(x)
-    if noise.value_regions:
-        ok = ok & value_ok(frames, noise.value_regions)
-    if fill is not None:
-        x = torch.where(ok, x, fill.to(dtype))
-    return Cleaned(x, ok)
-
-
-def _levels(frames: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    # mean over valid pixels per frame; a mean stays continuous on integer counts
-    m = mask.reshape(-1)
-    return frames.reshape(frames.shape[0], -1)[:, m].mean(dim=1)
+def _reference(x: torch.Tensor, ok: torch.Tensor):
+    # per-pixel mean and sd over the frames, missing and each pixel's largest values out
+    n_out = min(max(1, math.ceil(REFERENCE_TRIM * len(x))), len(x) - 1)
+    # a top-k is far cheaper than a sort
+    top = torch.where(ok, x, -torch.inf).topk(n_out, dim=0).values
+    real = torch.isfinite(top)
+    top, x = torch.where(real, top, 0.0), torch.where(ok, x, 0.0)
+    n = ok.sum(0) - real.sum(0)
+    keep = n.to(x).clamp_min(1.0)
+    mean = (x.sum(0) - top.sum(0)) / keep
+    square = (x * x).sum(0) - (top * top).sum(0) - keep * mean * mean
+    var = square / (keep - 1.0).clamp_min(1.0)
+    return mean, torch.where(n > 1, var.clamp_min(0.0).sqrt(), 0.0)
 
 
 @torch.no_grad()
-def fit_batch(
-    noise: NoiseModel,
-    source,
-    dtype: torch.dtype = torch.float32,
-    views: bool = True,
-) -> BatchFit:
-    # pass 1: the trimmed reference, then the model; views also feeds the running views
-    t0 = time.perf_counter()
-    n = source.n_frames
-    mask = noise.valid_mask
+def fit_file(noise: NoiseModel, source, views: bool = True) -> FileFit:
+    # the trimmed reference, then the model; views also feeds a radial model's running views
+    n, mask = len(source), noise.valid_mask
+
+    def read(idx):
+        x = source.stack(idx)
+        return x, noise.usable(x)
+
+    def level(x):
+        # mean over valid pixels per frame; a mean stays continuous on integer counts
+        return x[:, mask].mean(1)
+
     k = min(REFERENCE_FRAMES, n)
-    picks = sorted({int(round(i * (n - 1) / max(k - 1, 1))) for i in range(k)})
-    cleaned = [
-        clean(noise, source.decode(picks[s : s + DECODE_BATCH]), dtype)
-        for s in range(0, len(picks), DECODE_BATCH)
-    ]
-    ref = torch.cat([c.frames for c in cleaned])
-    ok = torch.cat([c.ok for c in cleaned])
-    del cleaned
-    drop = max(1, math.ceil(REFERENCE_TRIM * len(picks)))
-    # missing values out: neither summed nor among each pixel's largest
-    n_ok = ok.sum(0)
-    kept = torch.where(ok, ref, 0.0)
-    if len(picks) > 1:
-        # each pixel's largest values out: a top-k is far cheaper than a sort
-        top = (
-            torch.where(ok, ref, -torch.inf)
-            .topk(min(drop, len(picks) - 1), dim=0)
-            .values
-        )
-        real = torch.isfinite(top)
-        top = torch.where(real, top, 0.0)
-        n_keep = n_ok - real.sum(0)
-        total = kept.sum(0) - top.sum(0)
-        squares = (kept * kept).sum(0) - (top * top).sum(0)
-        del top, real
-    else:
-        n_keep = n_ok
-        total, squares = kept.sum(0), (kept * kept).sum(0)
-    keep = n_keep.to(dtype).clamp_min(1.0)
-    centre = total / keep
-    spread = torch.where(
-        n_keep > 1,
-        ((squares - keep * centre * centre) / (keep - 1.0).clamp_min(1.0))
-        .clamp_min(0.0)
-        .sqrt(),
-        0.0,
-    )
+    picks = sorted({round(i * (n - 1) / max(k - 1, 1)) for i in range(k)})
+    x, ok = read(picks)
+    centre, spread = _reference(x, ok)
     ceiling = centre + ROBUST_K * torch.maximum(spread, centre.clamp_min(1.0).sqrt())
-    level_ref = float(_levels(torch.where(ok, ref, centre), mask).median())
-    del ref, ok, kept
+    reference = float(level(torch.where(ok, x, centre)).median())
+    del x, ok
 
     noise.reset()
     noise.frame_fill = centre
+    radial = isinstance(noise, FrameRadialNoise)
     robust, noise.robust_update = noise.robust_update, False
-    views = views or not isinstance(noise, FrameRadialNoise)
-    used, blank, dark = 0, [], []
+    fit = FileFit(n)
+    use = []
     try:
-        for s in range(0, n, DECODE_BATCH):
-            cleaned = clean(
-                noise, source.decode(range(s, min(s + DECODE_BATCH, n))), dtype, centre
-            )
-            frames = cleaned.frames
-            levels = _levels(frames, mask).tolist()
+        for lo in range(0, n, STACK):
+            x, ok = read(range(lo, min(lo + STACK, n)))
             # the dark test over the values read: a missing value takes the reference level
-            n_read = _levels(cleaned.ok.to(frames.dtype), mask).clamp_min(1e-12)
-            dark_levels = (
-                _levels(torch.where(cleaned.ok, frames, 0.0), mask) / n_read
-            ).tolist()
-            del cleaned
-            clipped = torch.minimum(frames, ceiling) if views else frames
-            for j, (frame, lv, dl) in enumerate(zip(clipped, levels, dark_levels)):
-                if level_ref > 0 and lv < BLANK_FRACTION * level_ref:
-                    blank.append(s + j)
-                    if dl < DARK_FRACTION * level_ref:
-                        dark.append(s + j)
+            read_level = level(torch.where(ok, x, 0.0)) / level(ok.to(x)).clamp_min(
+                1e-12
+            )
+            x = torch.where(ok, x, centre)
+            levels = zip(level(x).tolist(), read_level.tolist())
+            for i, (lv, rl) in enumerate(levels, lo):
+                if reference > 0 and lv < BLANK_FRACTION * reference:
+                    fit.blank.append(i)
+                    if rl < DARK_FRACTION * reference:
+                        fit.dark.append(i)
                     continue
-                if views:
-                    noise.update(frame.contiguous())
-                used += 1
+                use.append(i)
+                if views or not radial:
+                    noise.update(torch.minimum(x[i - lo], ceiling))
     finally:
         noise.robust_update = robust
-    fit = BatchFit(n, used, len(blank), level_ref, 0.0, ceiling, blank, dark=dark)
-    if isinstance(noise, FrameRadialNoise):
+    if radial:
 
-        def cleaned_frames(idx):
-            c = clean(noise, source.decode(idx), dtype, centre)
-            return c.frames, c.ok
+        def filled(idx):
+            x, ok = read(idx)
+            return torch.where(ok, x, centre)
 
-        fit.radial = noise.fit_radial(
-            lambda idx: clean(noise, source.decode(idx), dtype, centre).frames,
-            n,
-            ceiling,
-            centre,
-            spread,
-            skip=set(blank),
-            dark=noise.dark_variance(cleaned_frames, dark),
-        )
-    fit.seconds = time.perf_counter() - t0
+        dark = noise.dark_variance(read, fit.dark)
+        fit.radial = noise.fit_radial(filled, use, ceiling, centre, spread, dark)
     return fit

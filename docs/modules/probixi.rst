@@ -55,15 +55,6 @@ Multi-GPU
 
 .. autofunction:: run_data_parallel
 
-Batch mode
-==========
-
-.. autoclass:: BatchProbixi
-
-.. autofunction:: run_batches
-
-.. autofunction:: run_parallel
-
 Utilities
 =========
 

@@ -456,15 +456,14 @@ def test_db_writes_model_var_and_the_frames_null_boxes(geometry_dict, cell, tmp_
     ):
         setattr(result, "predicted_" + name, torch.tensor(v))
     result.predicted_n_pixels = torch.tensor([9.0, 8.0])
-    result.null_boxes = dict(
-        positions=torch.tensor([[10.0, 12.0], [80.0, 90.0], [50.0, 5.0]]),
-        excess=torch.tensor([-3.0, 4.5, 0.25]),
-        model_var=torch.tensor([40.0, 41.0, 39.0]),
-        model_var_photon=torch.tensor([39.0, 40.0, 38.0]),
-        background_model=torch.tensor([20.0, 21.0, 19.0]),
-        n_pixels=torch.tensor([9, 9, 7]),
-        n_masked=torch.tensor([0, 0, 2]),
-    )
+    # row, col, n_pixels, n_masked, background_model, excess, model_var, its photon part
+    result.null_boxes = torch.tensor(
+        [
+            [10.0, 12.0, 9, 0, 20.0, -3.0, 40.0, 39.0],
+            [80.0, 90.0, 9, 0, 21.0, 4.5, 41.0, 40.0],
+            [50.0, 5.0, 7, 2, 19.0, 0.25, 39.0, 38.0],
+        ]
+    ).T
     with DuckDBOffloader(out, geometry=geometry_dict, cell=cell) as off:
         off.write(result)
     conn = duckdb.connect(str(out), read_only=True)

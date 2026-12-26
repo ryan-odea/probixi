@@ -110,9 +110,9 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
         "aperture",
         "disk",
         "int_radius",
-        "random_read",
     ):
         kw.pop(name)
+    kw["by_file"] = not kw.pop("random_read")
     if kw["cell_file"] is None:
         raise click.UsageError("a unit cell (-p/--cell) is required for multi-GPU")
     if kw["output"] is None:
@@ -132,141 +132,6 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
         integrate=integrate,
         **kw,
     )
-
-
-def _run_batch(
-    device_list: Optional[list], opts: dict, refine, integrate, max_lattices
-) -> None:
-    from probixi.batch import (
-        BatchProbixi,
-        calibrate_run,
-        file_of,
-        run_batches,
-        run_parallel,
-    )
-    from probixi.indexer import SeedConfig
-    from probixi.probixi import Probixi, auto_device
-
-    o = opts
-    kwargs = dict(
-        list_file=o["list_file"],
-        geometry_file=o["geometry_file"],
-        cell_file=o["cell_file"],
-        mask_file=o["mask_file"],
-        noise_mode=o["noise_mode"],
-        warmup_frames=o["warmup_frames"],
-        noise_decay=o["noise_decay"],
-        flux_variance=o["flux_variance"],
-        flux_var_floor=o["flux_var_floor"],
-        random_seed=o["random_seed"],
-        seed=SeedConfig(max_lattices=max_lattices),
-        refine=refine,
-        integrate=integrate,
-        cell_calibrate=o["cell_calibrate"],
-        cell_calibrate_after=o["cell_calibrate_after"],
-        accelerated_calibration=o["accelerated_calibration"],
-        frame_screen_frac=0.0 if o["force_all"] else Probixi.frame_screen_frac,
-        radial_noise=o["radial_noise"],
-    )
-    several = o["workers_per_gpu"] != 1 or (
-        device_list is not None and len(device_list) > 1
-    )
-    if several and (o["peaks_only"] or o["render"] or o["gif"]):
-        raise click.UsageError(
-            "--devices, --gpus and --workers-per-gpu support the indexing path only "
-            "(not --peaks-only, --render, or --gif)"
-        )
-    start, stop = o["start"], o["stop"]
-    run = dict(
-        geometry_file=o["geometry_file"],
-        batch_size=o["batch_size"],
-        n_seed=o["seed_frames"],
-        enrich_alpha=o["enrich_alpha"] if o["enrich_gate"] else None,
-        target_noise_peaks=(
-            "auto" if o["target_noise_peaks"] is None else o["target_noise_peaks"]
-        ),
-        frame_range=None if start is None and stop is None else (start, stop),
-        recalibrate_every=o["recalibrate_every"],
-        panel=o["panel"],
-    )
-    quiet = o["quiet"]
-    log = (lambda m: None) if quiet else click.echo
-    if device_list:
-        devices = device_list
-    else:
-        auto = o["device"] in (None, "auto")
-        devices = [str(auto_device()) if auto else o["device"]]
-    per_device = 1 if o["workers_per_gpu"] == "auto" else int(o["workers_per_gpu"])
-    workers = len(devices) * per_device
-    if workers > 1:
-        devices = [d for d in devices for _ in range(per_device)]
-        res = run_parallel(o["output"], workers, kwargs, devices=devices, **run)
-        click.echo(
-            f"Wrote {res['indexed']} indexed frame(s) to {o['output']} with {workers} "
-            f"workers ({res['seconds']:.0f} s, merge {res['merge_s']:.0f} s)"
-        )
-        return
-    px = BatchProbixi(device=devices[0], **kwargs)
-    if not quiet:
-        click.echo(
-            f"File by file: {px.metadata.n_frames} frames in {px.metadata.n_files} "
-            f"file(s), radial noise {'on' if o['radial_noise'] else 'off'}"
-        )
-    if o["gif"]:
-        with file_of(px, start or 0, fit=False) as source:
-            first = px._globals[0]
-            n = min(o["seed_frames"], source.n_frames)
-            px.noise_diagnostics(
-                o["gif"],
-                start=first,
-                stop=first + n,
-                batch_size=max(1, o["batch_size"]),
-            )
-        if not quiet:
-            click.echo(f"Wrote noise diagnostic GIF to {o['gif']}")
-    if o["output"] is not None:
-        stats = run_batches(px, o["output"], peaks_only=o["peaks_only"], log=log, **run)
-        f = stats.files
-        if o["peaks_only"]:
-            click.echo(
-                f"Wrote peaks for {sum(r['hits'] for r in f)} frame(s) to {o['output']}"
-            )
-        else:
-            click.echo(
-                f"Wrote {sum(r['indexed'] for r in f)} indexed frame(s), "
-                f"{sum(r['crystals'] for r in f)} crystals to {o['output']} "
-                f"({len(f)} file(s), calibration {stats.calibration_s:.0f} s, "
-                f"total {stats.seconds:.0f} s)"
-            )
-    if o["render"]:
-        if o["output"] is None:
-            calibrate_run(
-                px, frame_range=run["frame_range"], n_seed=run["n_seed"],
-                target_noise_peaks=run["target_noise_peaks"],
-            )  # fmt: skip
-        _render(px, o, lambda frame_id, dest: _render_one(px, frame_id, dest))
-
-
-def _render(px, o: dict, draw) -> None:
-    # every --render frame, to one image or into the --render-out directory
-    out = Path(o["render_out"]) if o["render_out"] else Path(".")
-    as_file = len(o["render"]) == 1 and out.suffix.lower() in _IMAGE_SUFFIXES
-    if not as_file:
-        out.mkdir(parents=True, exist_ok=True)
-    for spec in o["render"]:
-        frame_id = int(spec) if spec.lstrip("-").isdigit() else spec
-        dest = out if as_file else out / f"render_{spec.replace('/', '_')}.png"
-        draw(frame_id, dest)
-        if not o["quiet"]:
-            click.echo(f"Wrote {dest}")
-
-
-def _render_one(px, frame_id, dest) -> None:
-    # file by file: the frame is drawn against its own file's background
-    from probixi.batch import file_of
-
-    with file_of(px, px._resolve_frame_index(frame_id)):
-        px.show_frame(frame_id, path=dest)
 
 
 @click.command()
@@ -556,22 +421,18 @@ def _render_one(px, frame_id, dest) -> None:
     "--random-read",
     is_flag=True,
     default=False,
-    help="Read frames in any order across the run, as one stream calibrated on a "
-    "draw from all of it, instead of file by file. By default each file is read "
-    "whole into memory, decoded on the GPU where it can be, and processed against "
-    "a background model fitted to that file, with the run constants calibrated on "
-    "the first file (on each --recalibrate-every segment's first file); several "
-    "devices or --workers-per-gpu split the files.",
+    help="Calibrate on frames drawn at random from the whole run and follow the "
+    "background along it. By default the run constants come from the first file "
+    "(of each --recalibrate-every block) and the background is fitted to each "
+    "file on its own frames, which reads every file once.",
 )
 @click.option(
     "--radial-noise/--no-radial-noise",
     default=True,
     show_default=True,
-    help="Model each frame's background with its own radial profile over a "
-    "per-pixel response, read variance and neighbour correlations, fitted to "
-    "each file, or with --random-read to frames drawn at random from the run (or "
-    "from each --recalibrate-every segment). Off keeps each file's frozen "
-    "per-pixel model, or with --random-read the running per-pixel model.",
+    help="Model each frame's background as its own radial profile over a "
+    "per-pixel response, read variance and neighbour correlations. Off uses the "
+    "per-pixel mean and variance, frozen over a file or running with --random-read.",
 )
 def main(
     list_file: str,
@@ -674,9 +535,6 @@ def main(
     integrate_cfg = IntegrateConfig(
         aperture=aperture, shell_disk=shell_disk, radii=radii
     )
-    if not random_read:
-        _run_batch(device_list, opts, refine_cfg, integrate_cfg, max_lattices)
-        return
     if several:
         _run_multi_gpu(device_list, opts, refine_cfg, integrate_cfg)
         return
@@ -701,6 +559,7 @@ def main(
         cell_calibrate_after=cell_calibrate_after,
         accelerated_calibration=accelerated_calibration,
         frame_screen_frac=0.0 if force_all else Probixi.frame_screen_frac,
+        by_file=not random_read,
         radial_noise=radial_noise,
     )
 
@@ -743,13 +602,13 @@ def main(
             if tc.n_quiet_frames == 0:  # no signal-free seed frame: mirrored tail
                 msg += " (noise from the mirrored tail)"
         msg += f" flux_variance={'on' if probixi.flux_variance else 'off'}"
-        nf = probixi.noise_fit
-        if nf is not None and nf.radial is not None:
-            r = nf.radial
+        fit = probixi.noise_fit
+        if fit is not None and fit.radial is not None:
+            r = fit.radial
             msg += (
-                f" radial=on ({nf.n_frames} frames, {nf.n_blank} blank, "
+                f" radial=on ({fit.n_frames} frames, {len(fit.blank)} blank, "
                 f"gain={r.gain:.3g} read_var={r.read_var_median:.3g} "
-                f"dark={r.n_dark} hot={r.n_hot} kappa_rho={r.sharing_factor:.2f})"
+                f"dark={len(fit.dark)} hot={r.n_hot} kappa_rho={r.sharing_factor:.2f})"
             )
         if probixi.background_fluctuation is not None:
             msg += f" (background fluctuation {probixi.background_fluctuation:.2f})"
@@ -804,19 +663,25 @@ def main(
             )
 
     if render:
-        _render(
-            probixi,
-            opts,
-            lambda frame_id, dest: probixi.show_frame(frame_id, path=dest),
-        )
+        out = Path(render_out) if render_out else Path(".")
+        as_file = len(render) == 1 and out.suffix.lower() in _IMAGE_SUFFIXES
+        if not as_file:
+            out.mkdir(parents=True, exist_ok=True)
+        for spec in render:
+            frame_id = int(spec) if spec.lstrip("-").isdigit() else spec
+            dest = out if as_file else out / f"render_{spec.replace('/', '_')}.png"
+            probixi.show_frame(frame_id, path=dest)
+            if not quiet:
+                click.echo(f"Wrote {dest}")
         if output is None:
             return
 
-    frames = probixi.frames(start=start, stop=stop)
+    last = meta.n_frames if stop is None else min(stop, meta.n_frames)
+    frames = range(start or 0, last)
 
     if peaks_only:
         peaks = probixi.peak_stream(
-            frames, start_index=start or 0, estimate_scale=False
+            frames, estimate_scale=False, recalibrate_every=recalibrate_every
         )
         if is_duckdb_path(output):
             off_ctx = DuckDBOffloader(
@@ -851,7 +716,6 @@ def main(
     stream = probixi.index_frame_stream(
         frames,
         batch_size=batch_size,
-        start_index=start or 0,
         recalibrate_every=recalibrate_every,
         enrich_alpha=enrich_alpha if enrich_gate else None,
     )

@@ -74,10 +74,10 @@ def _box_sum_pool(xb: Tensor, radius: int) -> Tensor:
 
 @torch.no_grad()
 def _box_sum(x: Tensor, radius: int) -> Tensor:
-    # (2r+1)^2 box sum of x (..., H, W) with zero-pad edges, as two 1D ones-convolutions
+    # (2r+1)^2 box sum with zero-pad edges, as two 1D ones-convolutions
     if radius < 1:
         return x.clone()
-    xb = x.reshape(-1, 1, *x.shape[-2:])
+    xb = x.view(1, 1, *x.shape) if x.ndim == 2 else x.unsqueeze(1)
     if x.is_cuda:
         return _box_sum_pool(xb, radius).reshape(x.shape)
     kr, kc = _box_kernels(radius, x.device, x.dtype)
@@ -152,25 +152,6 @@ def matched_filter_z(
         den = F.conv2d(F.pad(m, pad), (u * u).view(1, 1, kH, kW)).reshape(mask.shape)
     # den = sum(u^2 m): unit variance under H0 however much of u is masked
     return num.reshape(z.shape) / den.clamp_min(1e-12).sqrt()
-
-
-@torch.no_grad()
-def matched_filter_z_stack(
-    z: Tensor, kernel: Tensor, mask: Tensor, den: Optional[Tensor] = None
-) -> Tensor:
-    # matched_filter_z of a (B, H, W) stack as grouped 1D convolutions, 5-9x faster on GPU
-    u = (kernel / kernel.norm().clamp_min(1e-12)).to(z)
-    uhat = _separable_1d(u)
-    n = uhat.numel()
-    B, H, W = z.shape
-    zm = (z * mask.to(z)).view(1, B, H, W)
-    rows = uhat.view(1, 1, 1, n).expand(B, 1, 1, n).contiguous()
-    cols = uhat.view(1, 1, n, 1).expand(B, 1, n, 1).contiguous()
-    num = F.conv2d(zm, rows, padding=(0, n // 2), groups=B)
-    num = F.conv2d(num, cols, padding=(n // 2, 0), groups=B).view(B, H, W)
-    if den is None:
-        den = matched_filter_denominator(mask.to(z), kernel)
-    return num / den.clamp_min(1e-12).sqrt()
 
 
 @torch.no_grad()

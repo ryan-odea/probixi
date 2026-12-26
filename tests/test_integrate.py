@@ -10,6 +10,7 @@ from probixi.indexer import IndexResult, RefineConfig, SeedConfig
 from probixi.indexer.indexer import Indexer
 from probixi.indexer.integrate import (
     ANNULUS_PIXELS,
+    NoiseTerms,
     choose_aperture,
     disk_overlap_counts,
     falloff_resolution_limit,
@@ -213,7 +214,7 @@ def test_integrate_rings_sigma_is_the_noise_model_not_the_annulus_spread():
         mean=mean,
         adu_per_photon=1.5,
         radii=(2.0, 4.0, 6.0),
-        var_scale2=2.0,
+        noise=NoiseTerms(var_scale2=2.0),
     )
     nb = sum(
         1 for dy in range(-6, 7) for dx in range(-6, 7) if 16 <= dy * dy + dx * dx <= 36
@@ -293,8 +294,7 @@ def test_integrate_rings_sigma_is_calibrated_on_correlated_noise():
                 mean=mean,
                 adu_per_photon=0.0,
                 radii=(3.0, 5.0, 8.0),
-                var_scale2=2.0,
-                rho=r,
+                noise=NoiseTerms(2.0, r),
             )
             out.append(inten / sigma)
     z_cor, z_ind = torch.cat(z_cor), torch.cat(z_ind)
@@ -310,18 +310,14 @@ def test_signal_gain_scales_a_measured_pixel_gain_by_the_shared_charge(
 
     idx = Indexer(geometry_dict, cell)
     idx._measured_gain = 0.86
-    idx._pixel_rho = (
-        ((0, 1), 0.054),
-        ((1, 0), 0.053),
-        ((1, 1), 0.0064),
-        ((1, -1), 0.0064),
-    )
+    rho = (((0, 1), 0.054), ((1, 0), 0.053), ((1, 1), 0.0064), ((1, -1), 0.0064))
+    idx.noise_terms = NoiseTerms(rho=rho)
     assert idx._signal_gain() == pytest.approx(
         0.86 * (1 + 2 * (0.054 + 0.053 + 0.0064 + 0.0064)), rel=1e-12
     )
     assert idx._adu_per_photon() == pytest.approx(0.86)
     given = Indexer(geometry_dict, cell, integrate=IntegrateConfig(adu_per_photon=1.0))
-    given._measured_gain, given._pixel_rho = 0.86, idx._pixel_rho
+    given._measured_gain, given.noise_terms = 0.86, idx.noise_terms
     assert given._signal_gain() == 1.0
 
 
@@ -342,11 +338,8 @@ def _local_mean_frame(x, prior, weight, mask, inner, outer):
 
 
 def test_model_background_variance_is_the_quadratic_form_with_the_local_term():
-    from probixi.indexer.integrate import (
-        _stamp_offsets,
-        local_coefficient,
-        model_background_variance,
-    )
+    from probixi.indexer.integrate import _stamp_offsets, model_background_variance
+    from probixi.peakfinding.peaks.neighborhood import annulus_count
 
     g = torch.Generator().manual_seed(4)
     H = W = 40
@@ -356,7 +349,7 @@ def test_model_background_variance_is_the_quadratic_form_with_the_local_term():
     var = 0.5 + torch.rand(H, W, generator=g, dtype=torch.float64)
     read = 0.3 * torch.rand(H, W, generator=g, dtype=torch.float64)
     rho = (((0, 1), 0.06), ((1, 0), 0.05), ((1, 1), 0.01), ((1, -1), 0.008))
-    coef = local_coefficient(weight, mask, inner, outer)
+    coef = weight / annulus_count(mask, inner, outer, weight.dtype)
     centre = torch.tensor([[19, 21]])
     extent, r_disk = 6, 2.5
     dr, dc, rad2 = _stamp_offsets(extent, "cpu")
@@ -365,16 +358,10 @@ def test_model_background_variance_is_the_quadratic_form_with_the_local_term():
     a, ap = model_background_variance(
         use[None],
         centre,
-        torch.zeros(1, dtype=torch.long),
         extent,
         3,
-        (2.0 * var)[None],
-        2.0,
-        rho,
-        read,
-        coef,
-        mask,
-        (inner, outer),
+        2.0 * var,
+        NoiseTerms(2.0, rho, read, coef, mask, (inner, outer)),
     )
     disk = torch.zeros(H, W, dtype=torch.float64)
     disk[rr[use], cc[use]] = 1.0
@@ -403,18 +390,15 @@ def test_model_background_variance_is_the_quadratic_form_with_the_local_term():
 
 
 def test_disk_sum_less_the_model_background_is_calibrated_with_its_local_term():
-    from probixi.indexer.integrate import (
-        _stamp_offsets,
-        local_coefficient,
-        model_background_variance,
-    )
+    from probixi.indexer.integrate import _stamp_offsets, model_background_variance
+    from probixi.peakfinding.peaks.neighborhood import annulus_count
 
     g = torch.Generator().manual_seed(5)
     H = W = 400
     inner, outer = 1, 3
     mask = torch.ones(H, W, dtype=torch.bool)
     weight = torch.full((H, W), 0.6, dtype=torch.float64)
-    coef = local_coefficient(weight, mask, inner, outer)
+    coef = weight / annulus_count(mask, inner, outer, weight.dtype)
     centres = torch.stack(
         torch.meshgrid(*(torch.arange(12, 388, 13),) * 2, indexing="ij"), -1
     ).reshape(-1, 2)
@@ -430,23 +414,12 @@ def test_disk_sum_less_the_model_background_is_calibrated_with_its_local_term():
         ymb = (
             (x - mean)[centres[:, 0, None] + dr, centres[:, 1, None] + dc] * use
         ).sum(1)
-        var = torch.full((1, H, W), v, dtype=torch.float64)
-        fid = torch.zeros(len(centres), dtype=torch.long)
-        a, _ = model_background_variance(
-            use,
-            centres,
-            fid,
-            extent,
-            2,
-            var,
-            1.0,
-            rho,
-            None,
-            coef,
-            mask,
-            (inner, outer),
+        var = torch.full((H, W), v, dtype=torch.float64)
+        local = NoiseTerms(1.0, rho, None, coef, mask, (inner, outer))
+        a, _ = model_background_variance(use, centres, extent, 2, var, local)
+        a0, _ = model_background_variance(
+            use, centres, extent, 2, var, NoiseTerms(1.0, rho)
         )
-        a0, _ = model_background_variance(use, centres, fid, extent, 2, var, 1.0, rho)
         z_full.append(ymb / a.sqrt())
         z_disk.append(ymb / a0.sqrt())
     z_full, z_disk = torch.cat(z_full), torch.cat(z_disk)

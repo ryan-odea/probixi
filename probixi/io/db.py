@@ -20,7 +20,6 @@ from .writer import (
     A_INV_TO_NM_INV,
     _panel_bounds,
     _profile_radius,
-    _reflection_flags,
     _StreamWriter,
 )
 
@@ -97,6 +96,17 @@ _REFLECTION_COLUMNS = (
     "n_pixels",
     "background_model",
     "background_model_var",
+    "n_masked",
+    "n_overlap",
+    "model_var",
+    "model_var_photon",
+)
+
+# IndexResult.predicted_* that a result may lack, NULL then
+_REFLECTION_EXTRAS = (
+    "n_pixels",
+    "bg_model",
+    "bg_model_var",
     "n_masked",
     "n_overlap",
     "model_var",
@@ -570,11 +580,8 @@ class DuckDBOffloader(_StreamWriter):
             scale_sigma=crystals[0].scale_sigma if crystals else None,
         )
         self._peak_chunks.append((fid, peaks))
-        boxes = next(
-            (c.null_boxes for c in crystals if getattr(c, "null_boxes", None)), None
-        )
-        if boxes is not None:
-            self._null_chunks.append((fid, _null_box_host(boxes)))
+        if crystals and crystals[0].null_boxes is not None:
+            self._null_chunks.append((fid, _to_array(crystals[0].null_boxes)))
         self._refl_chunks += refl_chunks
         self._crystal_rows += crystal_rows
         self._frame_rows.append(frame)
@@ -724,7 +731,7 @@ class DuckDBOffloader(_StreamWriter):
         )
 
     def _reflections(self, result: "IndexResult") -> tuple:
-        # pos (2, N), hkl (3, N), I/sigma/peak/bg (4, N), extras (5, N); NaN unrecorded
+        # pos (2, N), hkl (3, N), I/sigma/peak/bg (4, N), extras (7, N); NaN unrecorded
         if result.predicted_hkl is not None:
             assert (
                 result.predicted_positions is not None
@@ -745,26 +752,12 @@ class DuckDBOffloader(_StreamWriter):
                     ]
                 )
             )
-            extras = _reflection_extras(result)
-            extras = (
-                np.array(extras)
-                if extras
-                else np.full((3, pos.shape[1]), np.nan, dtype=np.float32)
-            )
-            flags = _reflection_flags(result)
-            flags = (
-                np.array(flags)
-                if flags
-                else np.full((2, pos.shape[1]), np.nan, dtype=np.float32)
-            )
-            model = np.array(
+            extras = np.array(
                 [
-                    _nan_array(getattr(result, name, None), pos.shape[1])
-                    for name in ("predicted_model_var", "predicted_model_var_photon")
-                ],
-                dtype=np.float32,
-            ).reshape(2, pos.shape[1])
-            extras = np.vstack([extras, flags, model])
+                    _nan_array(getattr(result, "predicted_" + c), pos.shape[1])
+                    for c in _REFLECTION_EXTRAS
+                ]
+            )
         else:
             indexed = _to_array(result.indexed_mask, dtype=bool)
             pos = _to_array(result.positions)[indexed].T
@@ -1044,33 +1037,6 @@ def _to_array(t, n: int = 0, dtype=np.float32) -> np.ndarray:
     if t is None:
         return np.zeros(n, dtype=dtype)
     return t.detach().cpu().numpy().astype(dtype)
-
-
-def _null_box_host(boxes: dict) -> np.ndarray:
-    # a frame's null boxes as one (8, K) float32 array, rows as _NULL_BOX_COLUMNS
-    pos = boxes["positions"]
-    cols = [
-        pos[:, 0],
-        pos[:, 1],
-        boxes["n_pixels"],
-        boxes["n_masked"],
-        boxes["background_model"],
-        boxes["excess"],
-        boxes["model_var"],
-        boxes["model_var_photon"],
-    ]
-    return np.stack([_to_array(c).astype(np.float32).reshape(-1) for c in cols])
-
-
-def _reflection_extras(result) -> tuple:
-    cols = (
-        result.predicted_n_pixels,
-        result.predicted_bg_model,
-        result.predicted_bg_model_var,
-    )
-    if any(c is None for c in cols):
-        return ()
-    return tuple(c.detach().cpu().tolist() for c in cols)
 
 
 def _nan_array(t, n: int) -> np.ndarray:

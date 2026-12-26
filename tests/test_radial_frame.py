@@ -1,4 +1,4 @@
-"""End-to-end and CUDA/Triton parity tests for FrameRadialNoise and null boxes."""
+"""The per-frame radial background model, its ring kernel and the calibration helpers."""
 
 from __future__ import annotations
 
@@ -6,125 +6,102 @@ import pytest
 import torch
 
 from probixi.kernels import use_engine
+from probixi.peakfinding.noise.calibrate import _empirical_null_central_matching
+from probixi.peakfinding.noise.file_fit import fit_file
 from probixi.peakfinding.noise.radial_frame import (
     FrameRadialNoise,
-    _run_fit_pass,
-    _run_frame_background,
+    _photon_transfer,
+    _ring_sums,
 )
 
 H, W = 48, 56
-PANELS = [(0, 24, 0, 56), (24, 48, 0, 56)]
+GAIN = 6.0
 
 
-def _synthetic_frames(
-    n: int, device: str, seed: int = 21
-) -> tuple[torch.Tensor, FrameRadialNoise]:
-    g = torch.Generator().manual_seed(seed)
-    yy, xx = torch.meshgrid(
-        torch.arange(H, dtype=torch.float32),
-        torch.arange(W, dtype=torch.float32),
-        indexing="ij",
-    )
-    rr = ((yy - 22.0) ** 2 + (xx - 30.0) ** 2).sqrt()
-    lam = 10.0 * torch.exp(-rr / 24.0) + 3.0
-    G = 6.0
-    frames = []
-    for _ in range(n):
-        scale = 0.7 + 0.6 * float(torch.rand((), generator=g))
-        x = G * torch.poisson(lam * scale, generator=g) + 0.8 * torch.randn(
-            (H, W), generator=g
-        )
-        frames.append(x)
-    data = torch.stack(frames).to(device)
+class _Stack:
+    def __init__(self, data):
+        self.data = data
+
+    def __len__(self):
+        return len(self.data)
+
+    def stack(self, idx):
+        return self.data[list(idx)]
+
+
+def _fitted(n: int, device: str):
+    g = torch.Generator().manual_seed(21)
+    yy, xx = torch.meshgrid(torch.arange(H), torch.arange(W), indexing="ij")
+    lam = 10.0 * torch.exp(-torch.hypot(yy - 22.0, xx - 30.0) / 24.0) + 3.0
+    level = 0.7 + 0.6 * torch.rand(n, 1, 1, generator=g)
+    x = GAIN * torch.poisson(lam * level, generator=g)
+    x = (x + 0.8 * torch.randn(x.shape, generator=g)).to(device)
+    panels = [(0, 24, 0, W), (24, H, 0, W)]
     noise = FrameRadialNoise(
-        (H, W), beam_center=(22.0, 30.0), panels=PANELS, device=device
+        (H, W), beam_center=(22.0, 30.0), panels=panels, device=device
     )
-    return data, noise
+    return x, level.flatten(), noise, fit_file(noise, _Stack(x))
+
+
+def test_each_frame_gets_its_own_background_and_level():
+    x, level, noise, fit = _fitted(40, "cpu")
+    assert fit.radial.gain == pytest.approx(GAIN, rel=0.15)
+    scales = []
+    for frame in x:
+        clean, ok = noise.clean(frame)
+        assert torch.equal(clean, frame) and bool(ok.all())
+        z = noise.z_score(frame, combination="pixel")[noise.valid_mask]
+        assert abs(float(z.mean())) < 0.1 and float(z.std()) == pytest.approx(
+            1.0, abs=0.1
+        )
+        scales.append(noise.frame_scale[0])
+    ratio = torch.tensor(scales) / level
+    assert float(ratio.std() / ratio.mean()) < 0.03
 
 
 @pytest.mark.cuda
-def test_radial_triton_kernels_match_reference():
+def test_ring_kernel_matches_reference():
     if not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
-    data, noise = _synthetic_frames(12, "cuda")
-    x = data.reshape(data.shape[0], -1)
-    p_len = H * W
-    s = torch.ones(p_len, device="cuda", dtype=torch.float32)
-    read = torch.full((p_len,), 0.64, device="cuda", dtype=torch.float32)
-    cap = torch.full((p_len,), 1e6, device="cuda", dtype=torch.float32)
-    bins = noise.rotational.bin_idx.flatten().long()
-    n_bins = int(bins.max()) + 1
-    fitmask = noise.valid_mask.flatten()
-    pid = noise.panel.panel_map.long()
-
-    for last in (False, True):
+    x, _, noise, _ = _fitted(12, "cuda")
+    x, mask, p = x.flatten(1), noise.valid_mask.flatten(), noise._radial
+    prof = None
+    for _ in range(2):  # the clipped means, then a Fisher step from them
         with use_engine("reference"):
-            ref = _run_fit_pass(
-                x, s, read, cap, fitmask, bins, n_bins, 6.0, noise.valid_mask, pid, last
-            )
+            want = _ring_sums(x, p, mask, prof)
         with use_engine("accelerated"):
-            acc = _run_fit_pass(
-                x, s, read, cap, fitmask, bins, n_bins, 6.0, noise.valid_mask, pid, last
-            )
-        for a, b in zip(acc, ref):
-            torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-3)
-
-    good = torch.ones(n_bins, dtype=torch.bool, device="cuda")
-    rinfo = torch.ones(n_bins, dtype=torch.float32, device="cuda")
-    weight = torch.full((p_len,), 0.5, dtype=torch.float32, device="cuda")
-    ref_prof = ref[0].mean(0)
-    with use_engine("reference"):
-        fb_ref = _run_frame_background(
-            x,
-            s,
-            read,
-            6.0,
-            bins,
-            n_bins,
-            cap,
-            good,
-            rinfo,
-            weight,
-            ref_prof,
-            noise.valid_mask,
-        )
-    with use_engine("accelerated"):
-        fb_acc = _run_frame_background(
-            x,
-            s,
-            read,
-            6.0,
-            bins,
-            n_bins,
-            cap,
-            good,
-            rinfo,
-            weight,
-            ref_prof,
-            noise.valid_mask,
-        )
-    for a, b in zip(fb_acc, fb_ref):
-        torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-3)
+            got = _ring_sums(x, p, mask, prof)
+        torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-3)
+        prof = want[:, 0] / want[:, 1].clamp_min(1e-12)
 
 
-def test_frame_radial_prepare_and_observe_round_trip():
-    from probixi.batch import fit_batch
+def test_photon_transfer_slope_on_a_line():
+    level = torch.linspace(1.0, 100.0, 50_000)
+    assert _photon_transfer(level, 3.0 + 7.5 * level) == pytest.approx(7.5, rel=1e-3)
+    # no usable bins: the median variance-to-level ratio
+    assert _photon_transfer(level[:10], 2.0 * level[:10]) == pytest.approx(2.0)
 
-    data, noise = _synthetic_frames(20, "cpu", seed=22)
 
-    class _Src:
-        n_frames = data.shape[0]
+def test_null_scale_ignores_far_negative_values():
+    t = torch.randn(200_000, generator=torch.Generator().manual_seed(0)) + 0.3
+    mu0, sigma0 = _empirical_null_central_matching(t)
+    assert mu0 == pytest.approx(0.3, abs=0.01)
+    assert sigma0 == pytest.approx(1.0, abs=0.02)
+    # 0.1% of values far below, as where the background model overshoots
+    t[:200] = -5e5
+    assert _empirical_null_central_matching(t)[1] == pytest.approx(1.0, abs=0.02)
 
-        def decode(self, idx):
-            return data[list(idx)]
 
-    fit = fit_batch(noise, _Src(), torch.float32)
-    assert fit.radial is not None
-    assert fit.radial.gain == pytest.approx(6.0, rel=0.15)
-    views = list(data[:4].unbind(0))
-    means, variances = noise.prepare(data[:4], views)
-    assert means.shape == (4, H * W) and variances.shape == (4, H * W)
-    noise.observe(views[0])
-    pred = noise.predict(combination="pixel")
-    torch.testing.assert_close(pred["mean"], means[0].view(H, W))
-    torch.testing.assert_close(pred["var"], variances[0].view(H, W))
+def test_the_threshold_is_calibrated_on_the_statistic_the_search_uses():
+    # too little variance in the model: the null of T is the search's own, scale included
+    from probixi.peakfinding import PeakFinder, calibrate_noise, calibrate_threshold
+
+    x, _, noise, _ = _fitted(40, "cpu")
+    x = x.mean(0) + 1.3 * (x - x.mean(0))
+    finder = PeakFinder(noise, matched_filter=True)
+    calibrate_noise(noise, x).apply(noise, finder)
+    assert noise.var_scale > 1.1
+    tc = calibrate_threshold(noise, x, finder=finder)
+    scores = [finder.score(noise.clean(f)[0]) for f in x]
+    t = torch.cat([s["mf_max"][noise.valid_mask] for s in scores])
+    assert float(t.median()) == pytest.approx(tc.mu0, abs=1e-6)

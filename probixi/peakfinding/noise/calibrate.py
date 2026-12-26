@@ -17,7 +17,6 @@ from ..peaks.neighborhood import (
     LOCAL_BG_CLIP_K,
     gaussian_kernel_2d,
     local_mean_var,
-    matched_filter_z,
 )
 
 TAIL_RATIO_TOL = 1.5
@@ -226,35 +225,25 @@ def calibrate_noise(
 def _calibrate_per_frame(
     noise_model, frames, subsample: int, em_iters: int, robust_z: float, rng_seed: int
 ) -> CalibrationResult:
-    # nothing to blend: the variance scale on the seed frames' background z, then the mixture
-    mask = noise_model.valid_mask
-    valid_idx = torch.nonzero(mask.flatten(), as_tuple=False).squeeze(1)
-    if valid_idx.numel() == 0:
+    # nothing to blend: the variance scale of the seed frames' background z, then the mixture
+    valid = torch.nonzero(noise_model.valid_mask.flatten()).squeeze(1)
+    if valid.numel() == 0:
         raise ValueError("no valid pixels to calibrate on")
-    gen = torch.Generator()
-    gen.manual_seed(rng_seed)
-    take = min(subsample, valid_idx.numel())
-    perm = torch.randperm(valid_idx.numel(), generator=gen)[:take]
-    idx = valid_idx[perm.to(valid_idx.device)]
+    gen = torch.Generator().manual_seed(rng_seed)
+    perm = torch.randperm(valid.numel(), generator=gen)[:subsample]
+    idx = valid[perm.to(valid.device)]
     zs = []
     for f in frames:
-        noise_model.observe(f)
-        mu = noise_model.pixel.mean().flatten()[idx]
-        sd = noise_model.pixel.var().clamp_min(1e-12).sqrt().flatten()[idx]
-        zs.append((f.to(mu).flatten()[idx] - mu) / sd)
+        x = noise_model.clean(f)[0]
+        z = noise_model.z_score(x, combination="pixel")
+        zs.append(z.flatten()[idx])
     z = torch.stack(zs)
-    # the model's variance should give background z unit variance: var_scale is the check
-    zb = z[z.abs() < robust_z]
-    v = float(zb.var(unbiased=False)) if zb.numel() >= 100 else 1.0
-    var_scale = math.sqrt(max(v, 1e-6))
-    kappa, prior_peak = _em_two_gaussian((z / var_scale).flatten(), em_iters)
+    body = z[z.abs() < robust_z]
+    v = float(body.var(unbiased=False)) if body.numel() >= 100 else 1.0
+    scale = math.sqrt(max(v, 1e-6))
+    kappa, prior_peak = _em_two_gaussian((z / scale).flatten(), em_iters)
     return CalibrationResult(
-        weights={"pixel": 1.0},
-        var_scale=var_scale,
-        kappa=kappa,
-        prior_peak=prior_peak,
-        background_var=v,
-        n_pixels=int(idx.numel()),
+        {"pixel": 1.0}, scale, kappa, prior_peak, v, int(idx.numel())
     )
 
 
@@ -463,7 +452,7 @@ class ThresholdCalibration:
             )
             for s in finder.mf_scales
         ]
-        finder._pred_key = None  # force MF denominator recompute
+        finder._den_key = None  # force MF denominator recompute
         return self
 
 
@@ -485,16 +474,11 @@ def calibrate_threshold(
     target_noise_peaks: Optional[float] = None,
     quiet_quantile: float = 0.5,
     tail_ratio_tol: float = TAIL_RATIO_TOL,
-    mf_scales: tuple[float, ...] = (1.0, 1.6, 2.4),
-    local_inner_radius: int = 4,
-    local_outer_radius: int = 9,
     size_min: int = 2,
     threshold_grid_min: float = 3.0,
     threshold_grid_max: float = 8.0,
     threshold_grid_step: float = 0.1,
     body_subsample: int = 1_000_000,
-    flux_variance: bool = False,
-    flux_var_floor: float = 0.15,
     rng_seed: int = 0,
     finder=None,
 ) -> ThresholdCalibration:
@@ -524,11 +508,6 @@ def calibrate_threshold(
         frames. Used only when fewer than 4 frames pass the null cut and either the
         tail ratio exceeds ``tail_ratio_tol`` or the mirrored tail ``-min_s T_s``
         already meets the budget at the lowest grid value.
-    mf_scales : tuple[float, ...]
-        Gaussian template widths in pixels.
-    local_inner_radius, local_outer_radius : int
-        Inner and outer half-widths, in pixels, of the square per-frame background
-        annulus.
     size_min : int
         Pixels above the threshold required in the 3 x 3 neighbourhood of a counted
         maximum.
@@ -536,15 +515,11 @@ def calibrate_threshold(
         Range and step of the threshold sweep.
     body_subsample : int
         Cap on the pooled ``T`` values for the empirical null.
-    flux_variance : bool
-        Whiten against the flux-scaled variance from :func:`fit_photon_transfer`.
-    flux_var_floor : float
-        Lower bound on the flux-scaled variance, as a fraction of the running
-        variance.
     rng_seed : int
         Seed for the ``T`` subsample.
     finder : PeakFinder, optional
-        Receives the result through :meth:`ThresholdCalibration.apply`.
+        Its own scores are the ``T`` measured, and it receives the result through
+        :meth:`ThresholdCalibration.apply`; by default one of default settings.
 
     Returns
     -------
@@ -563,22 +538,13 @@ def calibrate_threshold(
     if threshold_grid_min >= threshold_grid_max:
         raise ValueError("threshold_grid_min must be < threshold_grid_max")
 
-    pred = noise_model.predict(combination="calibrated")
-    mu = pred["mean"]
-    var = pred["var"].clamp_min(1e-12)
-    mask = pred["mask"]
-    device = mu.device
-    dtype = mu.dtype
+    if finder is None:
+        from ..peaks.peakfinder import PeakFinder
 
-    kernels = [
-        gaussian_kernel_2d(
-            2 * int(math.ceil(3.0 * float(s))) + 1,
-            float(s),
-            device=device,
-            dtype=dtype,
-        )
-        for s in mf_scales
-    ]
+        finder = PeakFinder(noise_model, combination="calibrated")
+    finder.matched_filter, finder._den_key = True, None
+    mask = noise_model.valid_mask
+    device, dtype = mask.device, noise_model.pixel.mean_.dtype
 
     n_steps = (
         int(round((threshold_grid_max - threshold_grid_min) / threshold_grid_step)) + 1
@@ -622,40 +588,9 @@ def calibrate_threshold(
     )
     try:
         for f in frames:
-            f = f.to(dtype=dtype, device=device)
-            if noise_model.per_frame:
-                # as the finder: the frame's own background and variance, no local correction
-                noise_model.observe(f)
-                pred = noise_model.predict(combination="calibrated")
-                mu, var = pred["mean"], pred["var"].clamp_min(1e-12)
-                z = torch.where(mask, (f - mu) / var.sqrt(), torch.zeros_like(f))
-            else:
-                lm, lv = local_mean_var(
-                    f - mu,
-                    mask,
-                    local_inner_radius,
-                    local_outer_radius,
-                    clip_hi=LOCAL_BG_CLIP_K * var.sqrt(),
-                )
-                mean_eff = mu + lm
-                if flux_variance:
-                    var_eff = flux_variance_floor(
-                        noise_model, mean_eff, lv, var, floor_coef=flux_var_floor
-                    )
-                else:
-                    var_eff = torch.maximum(var, lv)
-                z = torch.where(
-                    mask, (f - mean_eff) / var_eff.sqrt(), torch.zeros_like(f)
-                )
-            T: Optional[Tensor] = None
-            T_min: Optional[Tensor] = None
-            for k in kernels:
-                t = matched_filter_z(z, k, mask)
-                if noise_model.per_frame:
-                    t = t / noise_model.mf_scale(k)
-                T = t if T is None else torch.maximum(T, t)
-                T_min = t if T_min is None else torch.minimum(T_min, t)
-            assert T is not None and T_min is not None
+            # the search's own statistic, and that of the negated frame
+            maps = finder.score(noise_model.clean(f.to(dtype=dtype, device=device))[0])
+            T, mirror = maps["mf_max"], finder._mf_scale_max(-maps["z"], mask)
             flat = T[mask]
             t_max_per_frame.append(float(flat.max()))
             if flat.numel() > per_frame_cap:
@@ -664,7 +599,7 @@ def calibrate_threshold(
             else:
                 body_pieces.append(flat.cpu())
             counts.append(blob_counts(T))
-            mirrored.append(blob_counts(-T_min))
+            mirrored.append(blob_counts(mirror))
     finally:
         draws.shutdown(cancel_futures=True)
 
@@ -731,9 +666,7 @@ def calibrate_threshold(
         achieved_noise_peaks=achieved,
         n_quiet_frames=len(quiet_idx),
         quiet_max_T=quiet_max_T,
-        mf_scales=tuple(float(s) for s in mf_scales),
+        mf_scales=finder.mf_scales,
         tail_ratio=tail_ratio,
     )
-    if finder is not None:
-        result.apply(finder)
-    return result
+    return result.apply(finder)

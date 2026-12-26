@@ -254,6 +254,7 @@ class BlockConfig:
     target_noise_peaks: Union[float, str, None] = 5.0
     noise_mode: str = "online"
     radial_noise: bool = False
+    by_file: bool = False
     warmup_frames: int = 16
     noise_decay: float = 1.0
     flux_variance: Optional[bool] = None
@@ -300,6 +301,7 @@ def _warm_noise(p, lo: int, cfg) -> int:
         lo <= cfg.start
         or cfg.noise_mode != "online"
         or cfg.radial_noise
+        or cfg.by_file
         or cfg.recalibrate_every is not None
     ):
         return 0
@@ -372,6 +374,7 @@ def _calibrated(dev: torch.device, cfg: BlockConfig) -> Probixi:
         mask_file=cfg.mask_file,
         noise_mode=cfg.noise_mode,  # type: ignore[arg-type]
         radial_noise=cfg.radial_noise,
+        by_file=cfg.by_file,
         warmup_frames=cfg.warmup_frames,
         noise_decay=cfg.noise_decay,
         flux_variance=cfg.flux_variance,
@@ -437,7 +440,7 @@ def run_block(
             yield frame
 
     stream = p.index_frame_stream(
-        timed(p.frames(start=lo, stop=hi)),
+        range(lo, hi) if cfg.by_file else timed(p.frames(start=lo, stop=hi)),
         batch_size=cfg.batch_size,
         start_index=lo,
         recalibrate_every=cfg.recalibrate_every,
@@ -655,7 +658,7 @@ def _startup(times: dict, frames: int) -> dict:
         ("calibration load", "start", "loaded"),
         ("noise warm-up", "loaded", "warmed"),
         ("first frame", "warmed" if "warmed" in times else "loaded", "frame"),
-        ("first result", "frame", "result"),
+        ("first result", "frame" if "frame" in times else "loaded", "result"),
     )
     out = {k: times[b] - times[a] for k, a, b in steps if a in times and b in times}
     end = time.time()
@@ -719,6 +722,7 @@ def run_data_parallel(
     target_noise_peaks: Union[float, str, None] = 5.0,
     noise_mode: str = "online",
     radial_noise: bool = False,
+    by_file: bool = False,
     warmup_frames: int = 16,
     noise_decay: float = 1.0,
     flux_variance: Optional[bool] = None,
@@ -836,6 +840,7 @@ def run_data_parallel(
         target_noise_peaks=target_noise_peaks,
         noise_mode=noise_mode,
         radial_noise=radial_noise,
+        by_file=by_file,
         warmup_frames=warmup_frames,
         noise_decay=noise_decay,
         flux_variance=flux_variance,
@@ -977,8 +982,8 @@ def run_block_from_env(cfg: BlockConfig, output: PathLike) -> dict:
 
     Reads ``RANK``, ``WORLD_SIZE``, and ``LOCAL_RANK`` (torchrun), or
     ``SLURM_PROCID``, ``SLURM_NTASKS``, and ``SLURM_LOCALID`` (srun). Each rank
-    uses ``cuda:LOCAL_RANK``, or the CPU without CUDA, and writes
-    ``<output>.rank<N>``.
+    uses the GPU of its local rank, or the only one it sees, or the CPU without
+    CUDA, and writes ``<output>.rank<N>``.
 
     Parameters
     ----------
@@ -1007,11 +1012,10 @@ def run_block_from_env(cfg: BlockConfig, output: PathLike) -> dict:
     rank = _env_int("RANK", "SLURM_PROCID", default=0) or 0
     world = _env_int("WORLD_SIZE", "SLURM_NTASKS", default=1) or 1
     local = _env_int("LOCAL_RANK", "SLURM_LOCALID", default=rank) or 0
-    device = (
-        torch.device(f"cuda:{local}")
-        if torch.cuda.is_available()
-        else torch.device("cpu")
-    )
+    device = torch.device("cpu")
+    if torch.cuda.is_available():
+        # srun --gpus-per-task shows each rank its own GPU only, as cuda:0
+        device = torch.device("cuda", local % torch.cuda.device_count())
     times = None
     run = _run_id()
     if world > 1 and run is not None and cfg.calibration_file is None:

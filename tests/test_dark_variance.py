@@ -55,8 +55,7 @@ def test_dark_variance_recovers_the_pixels_and_leaves_out_photons_and_missing_va
     ok[7, 12:15, 30:33] = False
     noise = _noise()
     fit = noise.dark_variance(lambda idx: (x[list(idx)], ok[list(idx)]), list(range(n)))
-    assert fit.n_frames == n
-    got = fit.read.view(H, W).double()
+    got = fit.view(H, W).double()
     # each pixel's own variance, pulled toward its panel's median by DARK_PRIOR of n frames
     w = (n - 1) / (n - 1 + DARK_PRIOR)
     expect = w * read + (1 - w) * torch.where(torch.arange(H)[:, None] < 24, 0.8, 1.2)
@@ -66,7 +65,6 @@ def test_dark_variance_recovers_the_pixels_and_leaves_out_photons_and_missing_va
     assert float(got[5, 7]) > 0.8 * w * 20.0 and float(got[30, 40]) > 0.8 * w * 20.0
     for r, c in ((10, 10), (20, 20), (13, 31)):
         assert float(rel[r, c]) < 0.35, (r, c, float(got[r, c]), float(expect[r, c]))
-    assert fit.pixel_weight_median == pytest.approx(w, rel=1e-6)
 
 
 def test_dark_variance_with_few_frames_takes_the_panels_and_needs_dark_min():
@@ -80,7 +78,7 @@ def test_dark_variance_with_few_frames_takes_the_panels_and_needs_dark_min():
     few = noise.dark_variance(
         lambda idx: (x[list(idx)], ok[list(idx)]), list(range(DARK_MIN))
     )
-    got = few.read.view(H, W)
+    got = few.view(H, W)
     # mostly the panel's median: the two panels stay apart, the pixels close to it
     top, bottom = float(got[:24].median()), float(got[24:].median())
     assert 1.2 < bottom / top < 1.8
@@ -97,31 +95,30 @@ def test_dark_variance_with_few_frames_takes_the_panels_and_needs_dark_min():
 
 
 def test_gain_through_a_known_read_variance():
-    from probixi.peakfinding.noise.radial_frame import FrameRadialNoise
+    from probixi.peakfinding.noise.radial_frame import _gain_through
 
     g = torch.Generator().manual_seed(13)
     level = 0.5 + 20 * torch.rand(5000, generator=g, dtype=torch.float64)
     r = 0.05 + 0.1 * torch.rand(5000, generator=g, dtype=torch.float64)
     # exact on a line, whatever the weights
-    assert FrameRadialNoise._gain_through(
-        level, r + 7.5 * level, r, 6.0
-    ) == pytest.approx(7.5, rel=1e-9)
+    assert _gain_through(level, r + 7.5 * level, r, 6.0) == pytest.approx(7.5, rel=1e-9)
     # and unbiased on noisy variances (each from 400 frames)
     noisy = (
         (r + 7.5 * level)
         * torch.distributions.Chi2(399.0).sample((5000,)).double()
         / 399.0
     )
-    assert FrameRadialNoise._gain_through(level, noisy, r, 6.0) == pytest.approx(
-        7.5, rel=0.01
-    )
+    assert _gain_through(level, noisy, r, 6.0) == pytest.approx(7.5, rel=0.01)
 
 
 class _Source:
     def __init__(self, data):
-        self.data, self.n_frames = data, data.shape[0]
+        self.data = data
 
-    def decode(self, idx):
+    def __len__(self):
+        return len(self.data)
+
+    def stack(self, idx):
         return self.data[list(idx)]
 
 
@@ -161,17 +158,16 @@ def _file(g, read):
     return data, kinds
 
 
-def test_fit_batch_measures_the_read_variance_on_the_dark_frames():
-    from probixi.batch import fit_batch
+def test_fit_file_measures_the_read_variance_on_the_dark_frames():
+    from probixi.peakfinding.noise.file_fit import fit_file
 
     g = torch.Generator().manual_seed(14)
     read = _read(g)
     data, kinds = _file(g, read)
     noise = _noise()
-    fit = fit_batch(noise, _Source(data), torch.float32)
+    fit = fit_file(noise, _Source(data))
     assert fit.dark == [i for i, k in enumerate(kinds) if k == "dark"]
     assert sorted(fit.blank) == [i for i, k in enumerate(kinds) if k != "bright"]
-    assert fit.radial.n_dark == 30
     p = noise._radial
     got = p["read"].view(H, W).double()
     ok = noise.valid_mask
@@ -188,8 +184,8 @@ def test_fit_batch_measures_the_read_variance_on_the_dark_frames():
     assert float((var[:, m].double() / p["read"][m].double()).min()) >= 0.999
 
 
-def test_fit_batch_without_dark_frames_keeps_the_pixel_intercepts():
-    from probixi.batch import fit_batch
+def test_fit_file_without_dark_frames_keeps_the_pixel_intercepts():
+    from probixi.peakfinding.noise.file_fit import fit_file
     from probixi.peakfinding.noise.radial_frame import FrameRadialNoise
 
     g = torch.Generator().manual_seed(15)
@@ -206,10 +202,10 @@ def test_fit_batch_without_dark_frames_keeps_the_pixel_intercepts():
 
     FrameRadialNoise.dark_variance = spy
     try:
-        fit = fit_batch(noise, _Source(data[bright]), torch.float32)
+        fit = fit_file(noise, _Source(data[bright]))
     finally:
         FrameRadialNoise.dark_variance = real
-    assert calls == [[]] and fit.dark == [] and fit.radial.n_dark == 0
+    assert calls == [[]] and fit.dark == []
     p = noise._radial
     r = p["read"][noise.valid_mask.flatten()].double()
     # each pixel's own v - G mean, clamped at 0: the sampling noise of the bright frames' variance
