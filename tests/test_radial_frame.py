@@ -16,7 +16,9 @@ H, W = 48, 56
 PANELS = [(0, 24, 0, 56), (24, 48, 0, 56)]
 
 
-def _synthetic_frames(n: int, device: str, seed: int = 21) -> tuple[torch.Tensor, FrameRadialNoise]:
+def _synthetic_frames(
+    n: int, device: str, seed: int = 21
+) -> tuple[torch.Tensor, FrameRadialNoise]:
     g = torch.Generator().manual_seed(seed)
     yy, xx = torch.meshgrid(
         torch.arange(H, dtype=torch.float32),
@@ -29,10 +31,14 @@ def _synthetic_frames(n: int, device: str, seed: int = 21) -> tuple[torch.Tensor
     frames = []
     for _ in range(n):
         scale = 0.7 + 0.6 * float(torch.rand((), generator=g))
-        x = G * torch.poisson(lam * scale, generator=g) + 0.8 * torch.randn((H, W), generator=g)
+        x = G * torch.poisson(lam * scale, generator=g) + 0.8 * torch.randn(
+            (H, W), generator=g
+        )
         frames.append(x)
     data = torch.stack(frames).to(device)
-    noise = FrameRadialNoise((H, W), beam_center=(22.0, 30.0), panels=PANELS, device=device)
+    noise = FrameRadialNoise(
+        (H, W), beam_center=(22.0, 30.0), panels=PANELS, device=device
+    )
     return data, noise
 
 
@@ -53,9 +59,13 @@ def test_radial_triton_kernels_match_reference():
 
     for last in (False, True):
         with use_engine("reference"):
-            ref = _run_fit_pass(x, s, read, cap, fitmask, bins, n_bins, 6.0, noise.valid_mask, pid, last)
+            ref = _run_fit_pass(
+                x, s, read, cap, fitmask, bins, n_bins, 6.0, noise.valid_mask, pid, last
+            )
         with use_engine("accelerated"):
-            acc = _run_fit_pass(x, s, read, cap, fitmask, bins, n_bins, 6.0, noise.valid_mask, pid, last)
+            acc = _run_fit_pass(
+                x, s, read, cap, fitmask, bins, n_bins, 6.0, noise.valid_mask, pid, last
+            )
         for a, b in zip(acc, ref):
             torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-3)
 
@@ -64,9 +74,35 @@ def test_radial_triton_kernels_match_reference():
     weight = torch.full((p_len,), 0.5, dtype=torch.float32, device="cuda")
     ref_prof = ref[0].mean(0)
     with use_engine("reference"):
-        fb_ref = _run_frame_background(x, s, read, 6.0, bins, n_bins, cap, good, rinfo, weight, ref_prof, noise.valid_mask)
+        fb_ref = _run_frame_background(
+            x,
+            s,
+            read,
+            6.0,
+            bins,
+            n_bins,
+            cap,
+            good,
+            rinfo,
+            weight,
+            ref_prof,
+            noise.valid_mask,
+        )
     with use_engine("accelerated"):
-        fb_acc = _run_frame_background(x, s, read, 6.0, bins, n_bins, cap, good, rinfo, weight, ref_prof, noise.valid_mask)
+        fb_acc = _run_frame_background(
+            x,
+            s,
+            read,
+            6.0,
+            bins,
+            n_bins,
+            cap,
+            good,
+            rinfo,
+            weight,
+            ref_prof,
+            noise.valid_mask,
+        )
     for a, b in zip(fb_acc, fb_ref):
         torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-3)
 

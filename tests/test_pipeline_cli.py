@@ -182,7 +182,9 @@ def _radial_pipeline(lst_path, geom_path) -> Probixi:
     return px
 
 
-def test_radial_stream_fits_on_a_random_draw_and_models_each_frame(run_files, geom_path):
+def test_radial_stream_fits_on_a_random_draw_and_models_each_frame(
+    run_files, geom_path
+):
     from probixi.peakfinding.noise.radial_frame import FrameRadialNoise, RadialScale
 
     lst_path, _, truth = run_files
@@ -209,7 +211,9 @@ def test_radial_calibration_survives_torch_save(tmp_path, run_files, geom_path):
     # multi-GPU ranks load the calibrated pipeline from a torch.save file
     lst_path, _, _ = run_files
     px = _radial_pipeline(lst_path, geom_path)
-    list(px.peak_stream(px.frames(start=N_NOISE, stop=N_NOISE + 1), start_index=N_NOISE))
+    list(
+        px.peak_stream(px.frames(start=N_NOISE, stop=N_NOISE + 1), start_index=N_NOISE)
+    )
     path = tmp_path / "cal.pt"
     torch.save(px, path)
     back = torch.load(path, weights_only=False)

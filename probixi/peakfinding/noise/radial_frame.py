@@ -67,6 +67,11 @@ def _photon_transfer(level: Tensor, var: Tensor) -> float:
     return float((var / level.clamp_min(1e-12)).median().clamp_min(1e-6))
 
 
+def _wide(device) -> torch.dtype:
+    # dtype of the accumulated sums: MPS has no float64
+    return torch.float32 if torch.device(device).type == "mps" else torch.float64
+
+
 @dataclass
 class RadialFit:
     # one file's fit; pixel_var_inflation: frozen per-pixel variance over the model's
@@ -146,7 +151,7 @@ class FrameRadialNoise(NoiseModel):
         if len(dark) < DARK_MIN:
             return None
         valid = self.valid_mask.flatten()
-        f64 = torch.float64
+        f64 = _wide(valid.device)
 
         def moments(centre=None, limit=None):
             n = torch.zeros(valid.shape, dtype=f64, device=valid.device)
@@ -206,8 +211,8 @@ class FrameRadialNoise(NoiseModel):
         H, W = shape
         bins = self.rotational.bin_idx.flatten()
         n_bins = int(bins.max()) + 1
-        f32, f64 = torch.float32, torch.float64
         dev = bins.device
+        f32, f64 = torch.float32, _wide(dev)
         valid = self.valid_mask.flatten()
         vf64 = valid.to(f64)
         use = [i for i in range(n_frames) if i not in skip]
@@ -370,7 +375,8 @@ class FrameRadialNoise(NoiseModel):
         level: Tensor, var: Tensor, read: Tensor, g0: float, iters: int = 4
     ) -> float:
         # G of var = read + G level with r known per pixel: WLS, weights 1 / var^2
-        level, var, read = level.double(), var.double(), read.double()
+        f64 = _wide(level.device)
+        level, var, read = level.to(f64), var.to(f64), read.to(f64)
         g = float(g0)
         for _ in range(iters):
             w = 1.0 / (read + g * level).clamp_min(1e-12) ** 2

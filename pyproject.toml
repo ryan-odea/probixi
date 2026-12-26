@@ -38,7 +38,9 @@ dependencies = [
     "h5py",
     "hdf5plugin",
     "numpy",
-    "torch",
+    # 2.16.0 fails to compile basic operations on the Mac GPU (MPS)
+    "torch; sys_platform != 'darwin'",
+    "torch!=2.16.0; sys_platform == 'darwin'",
     "matplotlib",
     "pillow",
     "duckdb",

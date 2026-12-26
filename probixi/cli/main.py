@@ -137,11 +137,15 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
 def _run_batch(
     device_list: Optional[list], opts: dict, refine, integrate, max_lattices
 ) -> None:
-    import torch
-
-    from probixi.batch import BatchProbixi, calibrate_run, file_of, run_batches, run_parallel
+    from probixi.batch import (
+        BatchProbixi,
+        calibrate_run,
+        file_of,
+        run_batches,
+        run_parallel,
+    )
     from probixi.indexer import SeedConfig
-    from probixi.probixi import Probixi
+    from probixi.probixi import Probixi, auto_device
 
     o = opts
     kwargs = dict(
@@ -164,7 +168,9 @@ def _run_batch(
         frame_screen_frac=0.0 if o["force_all"] else Probixi.frame_screen_frac,
         radial_noise=o["radial_noise"],
     )
-    several = o["workers_per_gpu"] != 1 or (device_list is not None and len(device_list) > 1)
+    several = o["workers_per_gpu"] != 1 or (
+        device_list is not None and len(device_list) > 1
+    )
     if several and (o["peaks_only"] or o["render"] or o["gif"]):
         raise click.UsageError(
             "--devices, --gpus and --workers-per-gpu support the indexing path only "
@@ -189,7 +195,7 @@ def _run_batch(
         devices = device_list
     else:
         auto = o["device"] in (None, "auto")
-        devices = [("cuda" if torch.cuda.is_available() else "cpu") if auto else o["device"]]
+        devices = [str(auto_device()) if auto else o["device"]]
     per_device = 1 if o["workers_per_gpu"] == "auto" else int(o["workers_per_gpu"])
     workers = len(devices) * per_device
     if workers > 1:
@@ -211,7 +217,10 @@ def _run_batch(
             first = px._globals[0]
             n = min(o["seed_frames"], source.n_frames)
             px.noise_diagnostics(
-                o["gif"], start=first, stop=first + n, batch_size=max(1, o["batch_size"])
+                o["gif"],
+                start=first,
+                stop=first + n,
+                batch_size=max(1, o["batch_size"]),
             )
         if not quiet:
             click.echo(f"Wrote noise diagnostic GIF to {o['gif']}")
@@ -219,7 +228,9 @@ def _run_batch(
         stats = run_batches(px, o["output"], peaks_only=o["peaks_only"], log=log, **run)
         f = stats.files
         if o["peaks_only"]:
-            click.echo(f"Wrote peaks for {sum(r['hits'] for r in f)} frame(s) to {o['output']}")
+            click.echo(
+                f"Wrote peaks for {sum(r['hits'] for r in f)} frame(s) to {o['output']}"
+            )
         else:
             click.echo(
                 f"Wrote {sum(r['indexed'] for r in f)} indexed frame(s), "
@@ -793,7 +804,11 @@ def main(
             )
 
     if render:
-        _render(probixi, opts, lambda frame_id, dest: probixi.show_frame(frame_id, path=dest))
+        _render(
+            probixi,
+            opts,
+            lambda frame_id, dest: probixi.show_frame(frame_id, path=dest),
+        )
         if output is None:
             return
 

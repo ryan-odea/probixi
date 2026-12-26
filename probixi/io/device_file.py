@@ -129,7 +129,9 @@ class DeviceFile:
             if layout.codec == "LZF":
                 raise Unsupported("LZF-compressed chunks are read by h5py")
             self._inflated = replace(layout, codec=None)
-            self._decoder(self._inflated)  # unshuffles on the device, so needs nvCOMP too
+            self._decoder(
+                self._inflated
+            )  # unshuffles on the device, so needs nvCOMP too
             self.mode = "inflate"
             self._raw = [_stored_raw(layout, size, mask) for _, size, mask in chunks]
             return

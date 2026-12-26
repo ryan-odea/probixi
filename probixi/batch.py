@@ -17,7 +17,16 @@ from .peakfinding.noise.file_fit import DECODE_BATCH, BatchFit, fit_batch
 from .peakfinding.noise.radial_frame import FrameRadialNoise
 from .probixi import Probixi
 
-__all__ = ["BatchProbixi", "calibrate_run", "file_of", "fit_batch", "run_batches", "run_parallel", "BatchFit"]
+__all__ = [
+    "BatchProbixi",
+    "calibrate_run",
+    "file_of",
+    "fit_batch",
+    "run_batches",
+    "run_parallel",
+    "BatchFit",
+]
+
 
 class BatchProbixi(Probixi):
     """:class:`Probixi` that processes a run file by file (the ``probixi`` default).
@@ -192,7 +201,9 @@ class _Reader:
             torch.cuda.synchronize(self.device)
 
 
-def _writer(probixi, output, *, peaks_only, part, rank, geometry_file, panel, frame_range):
+def _writer(
+    probixi, output, *, peaks_only, part, rank, geometry_file, panel, frame_range
+):
     # the offloader of the output's kind and its write method
     from .io import DataOffloader, DuckDBOffloader, PeakOffloader, is_duckdb_path
 
@@ -370,7 +381,10 @@ def run_batches(
                 frames = probixi.file_frames(lo, hi)
                 if peaks_only:
                     peaks = probixi.peak_stream(
-                        frames, start_index=start, update_noise=False, estimate_scale=False
+                        frames,
+                        start_index=start,
+                        update_noise=False,
+                        estimate_scale=False,
                     )
                     for result in peaks:
                         counts["frames"] += 1
@@ -447,7 +461,9 @@ def calibrate_run(
     if not chosen:
         raise ValueError(f"no frames of the run in {frame_range}")
     probixi.cell_calibrate_rounds = 0
-    return _Reader(probixi, entries, budget).calibrate(next(iter(chosen)), calibration_seed, **opts)
+    return _Reader(probixi, entries, budget).calibrate(
+        next(iter(chosen)), calibration_seed, **opts
+    )
 
 
 @contextmanager

@@ -21,7 +21,9 @@ G = 8.0  # ADU per photon
 def _noise():
     from probixi.peakfinding.noise.radial_frame import FrameRadialNoise
 
-    return FrameRadialNoise((H, W), beam_center=(22.0, 30.0), panels=PANELS, value_flags=FLAGS)
+    return FrameRadialNoise(
+        (H, W), beam_center=(22.0, 30.0), panels=PANELS, value_flags=FLAGS
+    )
 
 
 def _read(g):
@@ -34,7 +36,9 @@ def _read(g):
 
 
 def _dark(read, n, g):
-    return (read.sqrt() * torch.randn((n, H, W), generator=g, dtype=torch.float64)).float()
+    return (
+        read.sqrt() * torch.randn((n, H, W), generator=g, dtype=torch.float64)
+    ).float()
 
 
 def test_dark_variance_recovers_the_pixels_and_leaves_out_photons_and_missing_values():
@@ -73,14 +77,23 @@ def test_dark_variance_with_few_frames_takes_the_panels_and_needs_dark_min():
     noise = _noise()
     x = _dark(read, DARK_MIN, g)
     ok = torch.ones_like(x, dtype=torch.bool)
-    few = noise.dark_variance(lambda idx: (x[list(idx)], ok[list(idx)]), list(range(DARK_MIN)))
+    few = noise.dark_variance(
+        lambda idx: (x[list(idx)], ok[list(idx)]), list(range(DARK_MIN))
+    )
     got = few.read.view(H, W)
     # mostly the panel's median: the two panels stay apart, the pixels close to it
     top, bottom = float(got[:24].median()), float(got[24:].median())
     assert 1.2 < bottom / top < 1.8
-    spread = (got[:24] / top).flatten().quantile(torch.tensor([0.05, 0.95], dtype=got.dtype))
+    spread = (
+        (got[:24] / top).flatten().quantile(torch.tensor([0.05, 0.95], dtype=got.dtype))
+    )
     assert 0.8 < float(spread[0]) and float(spread[1]) < 1.3
-    assert noise.dark_variance(lambda idx: (x[list(idx)], ok[list(idx)]), list(range(DARK_MIN - 1))) is None
+    assert (
+        noise.dark_variance(
+            lambda idx: (x[list(idx)], ok[list(idx)]), list(range(DARK_MIN - 1))
+        )
+        is None
+    )
 
 
 def test_gain_through_a_known_read_variance():
@@ -90,10 +103,18 @@ def test_gain_through_a_known_read_variance():
     level = 0.5 + 20 * torch.rand(5000, generator=g, dtype=torch.float64)
     r = 0.05 + 0.1 * torch.rand(5000, generator=g, dtype=torch.float64)
     # exact on a line, whatever the weights
-    assert FrameRadialNoise._gain_through(level, r + 7.5 * level, r, 6.0) == pytest.approx(7.5, rel=1e-9)
+    assert FrameRadialNoise._gain_through(
+        level, r + 7.5 * level, r, 6.0
+    ) == pytest.approx(7.5, rel=1e-9)
     # and unbiased on noisy variances (each from 400 frames)
-    noisy = (r + 7.5 * level) * torch.distributions.Chi2(399.0).sample((5000,)).double() / 399.0
-    assert FrameRadialNoise._gain_through(level, noisy, r, 6.0) == pytest.approx(7.5, rel=0.01)
+    noisy = (
+        (r + 7.5 * level)
+        * torch.distributions.Chi2(399.0).sample((5000,)).double()
+        / 399.0
+    )
+    assert FrameRadialNoise._gain_through(level, noisy, r, 6.0) == pytest.approx(
+        7.5, rel=0.01
+    )
 
 
 class _Source:
@@ -107,7 +128,11 @@ class _Source:
 def _file(g, read):
     # 40 bright frames, 3 weak (3% of the level: blank, not dark), 30 dark ones with a few
     # stray photons, a missing block in one dark frame
-    yy, xx = torch.meshgrid(torch.arange(H, dtype=torch.float64), torch.arange(W, dtype=torch.float64), indexing="ij")
+    yy, xx = torch.meshgrid(
+        torch.arange(H, dtype=torch.float64),
+        torch.arange(W, dtype=torch.float64),
+        indexing="ij",
+    )
     rr = ((yy - 22.0) ** 2 + (xx - 30.0) ** 2).sqrt()
     lam = 12.0 * torch.exp(-rr / 25.0) + 4.0  # photons per pixel
     kinds = ["bright"] * 40 + ["weak"] * 3 + ["dark"] * 30
@@ -115,9 +140,19 @@ def _file(g, read):
     kinds = [kinds[i] for i in order]
     frames = []
     for k in kinds:
-        level = {"bright": 0.8 + 0.4 * float(torch.rand((), generator=g)), "weak": 0.03, "dark": 0.0}[k]
-        x = G * torch.poisson(lam * level, generator=g) if level > 0 else torch.zeros(H, W, dtype=torch.float64)
-        frames.append(x + read.sqrt() * torch.randn((H, W), generator=g, dtype=torch.float64))
+        level = {
+            "bright": 0.8 + 0.4 * float(torch.rand((), generator=g)),
+            "weak": 0.03,
+            "dark": 0.0,
+        }[k]
+        x = (
+            G * torch.poisson(lam * level, generator=g)
+            if level > 0
+            else torch.zeros(H, W, dtype=torch.float64)
+        )
+        frames.append(
+            x + read.sqrt() * torch.randn((H, W), generator=g, dtype=torch.float64)
+        )
     data = torch.stack(frames).float()
     dark = [i for i, k in enumerate(kinds) if k == "dark"]
     data[dark[0], 3, 4] += G
@@ -148,7 +183,7 @@ def test_fit_batch_measures_the_read_variance_on_the_dark_frames():
     x = data[dark].reshape(len(dark), -1).to(p["s"])
     mean, var, *_ = noise._frame_models(x)
     m = ok.flatten()
-    z2 = ((x - mean)[:, m].double() ** 2 / var[:, m].double())
+    z2 = (x - mean)[:, m].double() ** 2 / var[:, m].double()
     assert 0.8 < float(z2.mean()) < 1.25
     assert float((var[:, m].double() / p["read"][m].double()).min()) >= 0.999
 

@@ -202,7 +202,9 @@ def test_integrate_rings_sigma_is_the_noise_model_not_the_annulus_spread():
     # disk's n pixels give 2 n, the subtracted annulus mean 2 n^2 / nb, the spot g I
     excess, var, mean = _flat_frame(5.0)
     var = torch.full(SHAPE, 4.0, dtype=torch.float32)
-    excess = excess + 3.0 * torch.randn(SHAPE, generator=torch.Generator().manual_seed(0))
+    excess = excess + 3.0 * torch.randn(
+        SHAPE, generator=torch.Generator().manual_seed(0)
+    )
     excess[32, 32] += 400.0
     _, intensity, sigma, _, _, n, *_ = integrate_rings(
         torch.tensor([[32.0, 32.0]]),
@@ -213,7 +215,9 @@ def test_integrate_rings_sigma_is_the_noise_model_not_the_annulus_spread():
         radii=(2.0, 4.0, 6.0),
         var_scale2=2.0,
     )
-    nb = sum(1 for dy in range(-6, 7) for dx in range(-6, 7) if 16 <= dy * dy + dx * dx <= 36)
+    nb = sum(
+        1 for dy in range(-6, 7) for dx in range(-6, 7) if 16 <= dy * dy + dx * dx <= 36
+    )
     n = float(n[0])
     expected = 2.0 * n + 2.0 * n * n / nb + 1.5 * float(intensity[0])
     assert n == 13.0
@@ -228,19 +232,27 @@ def test_sum_variance_is_the_quadratic_form_of_the_covariance():
     S = 2 * E + 1
     w = torch.randn(N, S * S, generator=g, dtype=torch.float64)
     v = torch.rand(N, S * S, generator=g, dtype=torch.float64) + 0.5
-    rho = (((0, 1), 0.05), ((1, 0), 0.07), ((1, 1), 0.01), ((1, -1), 0.02), ((0, 2), 0.004))
+    rho = (
+        ((0, 1), 0.05),
+        ((1, 0), 0.07),
+        ((1, 1), 0.01),
+        ((1, -1), 0.02),
+        ((0, 2), 0.004),
+    )
     yy, xx = torch.meshgrid(torch.arange(S), torch.arange(S), indexing="ij")
     yy, xx = yy.flatten(), xx.flatten()
     corr = torch.eye(S * S, dtype=torch.float64)
     for (dy, dx), r in rho:
         for a, b in ((dy, dx), (-dy, -dx)):
-            corr[((yy[None, :] - yy[:, None]) == a) & ((xx[None, :] - xx[:, None]) == b)] = r
+            corr[
+                ((yy[None, :] - yy[:, None]) == a) & ((xx[None, :] - xx[:, None]) == b)
+            ] = r
     for k in range(N):
         sd = v[k].sqrt()
         cov = corr * sd[:, None] * sd[None, :]
-        assert float(sum_variance(w[k : k + 1], v[k : k + 1], E, rho)[0]) == pytest.approx(
-            float(w[k] @ cov @ w[k]), rel=1e-12
-        )
+        assert float(
+            sum_variance(w[k : k + 1], v[k : k + 1], E, rho)[0]
+        ) == pytest.approx(float(w[k] @ cov @ w[k]), rel=1e-12)
 
 
 def _correlated_noise(shape, a, generator):
@@ -263,7 +275,9 @@ def test_integrate_rings_sigma_is_calibrated_on_correlated_noise():
     g = torch.Generator().manual_seed(2)
     H = W = 600
     centres = torch.stack(
-        torch.meshgrid(*(torch.arange(10.0, 590.0, 14.0, dtype=torch.float64),) * 2, indexing="ij"),
+        torch.meshgrid(
+            *(torch.arange(10.0, 590.0, 14.0, dtype=torch.float64),) * 2, indexing="ij"
+        ),
         -1,
     ).reshape(-1, 2)
     z_cor, z_ind = [], []
@@ -289,12 +303,19 @@ def test_integrate_rings_sigma_is_calibrated_on_correlated_noise():
     assert float(z_ind.var()) > 1.25
 
 
-def test_signal_gain_scales_a_measured_pixel_gain_by_the_shared_charge(geometry_dict, cell):
+def test_signal_gain_scales_a_measured_pixel_gain_by_the_shared_charge(
+    geometry_dict, cell
+):
     from probixi.indexer.indexer import IntegrateConfig
 
     idx = Indexer(geometry_dict, cell)
     idx._measured_gain = 0.86
-    idx._pixel_rho = (((0, 1), 0.054), ((1, 0), 0.053), ((1, 1), 0.0064), ((1, -1), 0.0064))
+    idx._pixel_rho = (
+        ((0, 1), 0.054),
+        ((1, 0), 0.053),
+        ((1, 1), 0.0064),
+        ((1, -1), 0.0064),
+    )
     assert idx._signal_gain() == pytest.approx(
         0.86 * (1 + 2 * (0.054 + 0.053 + 0.0064 + 0.0064)), rel=1e-12
     )
@@ -369,7 +390,10 @@ def test_model_background_variance_is_the_quadratic_form_with_the_local_term():
     corr = torch.eye(H * W, dtype=torch.float64)
     for (dy, dx), r in rho:
         for sy, sx in ((dy, dx), (-dy, -dx)):
-            corr[((yy[None, :] - yy[:, None]) == sy) & ((xx[None, :] - xx[:, None]) == sx)] = r
+            corr[
+                ((yy[None, :] - yy[:, None]) == sy)
+                & ((xx[None, :] - xx[:, None]) == sx)
+            ] = r
     w = wq.flatten()
     for v, got in ((var, a), ((var - read).clamp_min(0.0), ap)):
         sd = v.flatten().sqrt()
@@ -403,11 +427,24 @@ def test_disk_sum_less_the_model_background_is_calibrated_with_its_local_term():
         prior = torch.full((H, W), 5.0, dtype=torch.float64)
         x = x + prior
         mean = _local_mean_frame(x, prior, weight, mask, inner, outer)
-        ymb = ((x - mean)[centres[:, 0, None] + dr, centres[:, 1, None] + dc] * use).sum(1)
+        ymb = (
+            (x - mean)[centres[:, 0, None] + dr, centres[:, 1, None] + dc] * use
+        ).sum(1)
         var = torch.full((1, H, W), v, dtype=torch.float64)
         fid = torch.zeros(len(centres), dtype=torch.long)
         a, _ = model_background_variance(
-            use, centres, fid, extent, 2, var, 1.0, rho, None, coef, mask, (inner, outer)
+            use,
+            centres,
+            fid,
+            extent,
+            2,
+            var,
+            1.0,
+            rho,
+            None,
+            coef,
+            mask,
+            (inner, outer),
         )
         a0, _ = model_background_variance(use, centres, fid, extent, 2, var, 1.0, rho)
         z_full.append(ymb / a.sqrt())

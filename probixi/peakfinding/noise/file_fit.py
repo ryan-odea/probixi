@@ -8,7 +8,7 @@ from typing import NamedTuple, Optional
 import torch
 
 from .model import ROBUST_K, NoiseModel, value_ok
-from .radial_frame import FrameRadialNoise, RadialFit
+from .radial_frame import FrameRadialNoise, RadialFit, _wide
 
 __all__ = ["BatchFit", "fit_batch", "clean"]
 
@@ -52,7 +52,7 @@ def clean(
         frames = frames.to(dtype)
         return Cleaned(frames, torch.ones_like(frames, dtype=torch.bool))
     wide = (torch.int32, torch.int64, torch.uint32, torch.uint64, torch.float64)
-    v = frames.to(torch.float64 if frames.dtype in wide else torch.float32)
+    v = frames.to(_wide(frames.device) if frames.dtype in wide else torch.float32)
     ok = torch.isfinite(v)
     if noise.value_regions:
         ok = ok & value_ok(v, noise.value_regions)

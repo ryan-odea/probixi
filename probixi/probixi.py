@@ -59,7 +59,13 @@ from .peakfinding.noise import (
     calibrate_threshold,
     fit_photon_transfer,
 )
-from .peakfinding.noise.file_fit import DECODE_BATCH, BatchFit, Cleaned, clean, fit_batch
+from .peakfinding.noise.file_fit import (
+    DECODE_BATCH,
+    BatchFit,
+    Cleaned,
+    clean,
+    fit_batch,
+)
 from .peakfinding.noise.model import flag_regions, value_ok
 from .peakfinding.noise.radial_frame import FIT_FRAMES, FrameRadialNoise, RadialScale
 
@@ -611,11 +617,16 @@ class Probixi:
         )
 
     def _sample_frame_indices(
-        self, k: int, exclude: Iterable[int] = (), span: Optional[tuple[int, int]] = None
+        self,
+        k: int,
+        exclude: Iterable[int] = (),
+        span: Optional[tuple[int, int]] = None,
     ) -> list[int]:
         skip = set(exclude)
         lo, hi = span or (0, int(self.metadata.n_frames))
-        pool = [i for i in range(lo, min(hi, int(self.metadata.n_frames))) if i not in skip]
+        pool = [
+            i for i in range(lo, min(hi, int(self.metadata.n_frames))) if i not in skip
+        ]
         return sorted(random.Random(self.random_seed).sample(pool, min(k, len(pool))))
 
     def _frames_at(self, indices: Iterable[int]) -> Iterator[Tensor]:
@@ -1244,7 +1255,10 @@ class Probixi:
             self.flux_variance = False
             if seed_frames is None or self._noise_span is not None:
                 noise_frames = _FrameSource(
-                    self, self._sample_frame_indices(self.radial_frames, span=self._noise_span)
+                    self,
+                    self._sample_frame_indices(
+                        self.radial_frames, span=self._noise_span
+                    ),
                 )
         if self._level_ref is None and seed:
             # the candidate pass already measured every drawn seed frame
@@ -1290,7 +1304,9 @@ class Probixi:
                 **topts,
             )
         self._scale_ref = (
-            RadialScale(self.noise) if self.noise.per_frame else ScaleReference(self.noise)
+            RadialScale(self.noise)
+            if self.noise.per_frame
+            else ScaleReference(self.noise)
         )
         if self.indexer is not None and self.noise.gain is not None:
             self.indexer._measured_gain = self.noise.gain
@@ -1856,7 +1872,9 @@ class _FrameStack:
             self.n_frames = len(frames)
         else:
             self._source = None
-            self._frames = [f for t in frames for f in (t.unbind(0) if t.ndim == 3 else (t,))]
+            self._frames = [
+                f for t in frames for f in (t.unbind(0) if t.ndim == 3 else (t,))
+            ]
             self.n_frames = len(self._frames)
 
     def decode(self, positions: Iterable[int]) -> Tensor:

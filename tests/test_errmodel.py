@@ -43,8 +43,20 @@ def test_parse_geometry_matches_read_geometry(tmp_path):
     assert a.beam_center == b.beam_center and a.pixel_size == b.pixel_size
 
 
-def _db(path, *, n_refl=4000, n_boxes=40_000, gain=2.0, n_bg=280.0, ratio=1.0, share=(0.95, 0.99),
-        k_read=None, k_photon=None, masked=0.0, seed=0):
+def _db(
+    path,
+    *,
+    n_refl=4000,
+    n_boxes=40_000,
+    gain=2.0,
+    n_bg=280.0,
+    ratio=1.0,
+    share=(0.95, 0.99),
+    k_read=None,
+    k_photon=None,
+    masked=0.0,
+    seed=0,
+):
     """Signal-free reflections past their crystal's limit, and spot-free boxes.
 
     A box's ``excess`` scatters ``k_read`` times the read part and ``k_photon``
@@ -117,7 +129,9 @@ def _db(path, *, n_refl=4000, n_boxes=40_000, gain=2.0, n_bg=280.0, ratio=1.0, s
 
 
 def _law(conn):
-    return conn.execute("SELECT model_var, err_a, err_b FROM reflections ORDER BY rowid").fetchnumpy()
+    return conn.execute(
+        "SELECT model_var, err_a, err_b FROM reflections ORDER BY rowid"
+    ).fetchnumpy()
 
 
 def test_error_model_keeps_the_noise_model_while_the_boxes_agree(tmp_path):
@@ -131,8 +145,13 @@ def test_error_model_keeps_the_noise_model_while_the_boxes_agree(tmp_path):
         assert rec["family"] == "poisson_deviance"
         assert (rec["a_source"], rec["b_source"]) == ("model", "model")
         assert rec["ratio_a"] == pytest.approx(1.04, rel=0.02)
-        assert rec["ratio_b"] == rec["ratio_a"]  # photon-dominated boxes: their scatter is the photon part's
-        assert rec["signal_gain"] == 2.0 and rec["signal_gain_source"] == "integration.adu_per_photon"
+        assert (
+            rec["ratio_b"] == rec["ratio_a"]
+        )  # photon-dominated boxes: their scatter is the photon part's
+        assert (
+            rec["signal_gain"] == 2.0
+            and rec["signal_gain_source"] == "integration.adu_per_photon"
+        )
         assert rec["err_b"] == 2.0 and rec["n_boxes"] == 40_000
         got = _law(conn)
         np.testing.assert_array_equal(got["err_a"], got["model_var"])
@@ -142,11 +161,15 @@ def test_error_model_keeps_the_noise_model_while_the_boxes_agree(tmp_path):
         assert set(scatter["boxes"]) == {"whole", "disk_21"}
         assert scatter["past_limit"]["robust_var"] == pytest.approx(1.04, abs=0.1)
         # a second run writes the same columns and one record
-        conn.execute("CREATE TABLE error_model_cells (term VARCHAR)")  # of an earlier version
+        conn.execute(
+            "CREATE TABLE error_model_cells (term VARCHAR)"
+        )  # of an earlier version
         calibrate_error_model(conn)
         np.testing.assert_array_equal(_law(conn)["err_a"], got["err_a"])
         assert conn.execute("SELECT count(*) FROM error_model").fetchone() == (1,)
-        assert "error_model_cells" not in {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
+        assert "error_model_cells" not in {
+            r[0] for r in conn.execute("SHOW TABLES").fetchall()
+        }
     finally:
         conn.close()
 
@@ -162,8 +185,12 @@ def test_error_model_goes_empirical_with_a_warning_when_the_boxes_disagree(tmp_p
         assert (rec["a_source"], rec["b_source"]) == ("empirical", "empirical")
         assert rec["ratio_a"] == pytest.approx(1.3, rel=0.02)
         got = _law(conn)
-        np.testing.assert_allclose(got["err_a"], rec["ratio_a"] * got["model_var"], rtol=1e-12)
-        assert rec["err_b"] == pytest.approx(2.0 * rec["ratio_a"], rel=1e-12) and set(got["err_b"]) == {rec["err_b"]}
+        np.testing.assert_allclose(
+            got["err_a"], rec["ratio_a"] * got["model_var"], rtol=1e-12
+        )
+        assert rec["err_b"] == pytest.approx(2.0 * rec["ratio_a"], rel=1e-12) and set(
+            got["err_b"]
+        ) == {rec["err_b"]}
         scatter = json.loads(rec["scatter"])
         assert scatter["boxes"]["whole"]["robust_var"] == pytest.approx(1.0, abs=0.05)
         assert scatter["past_limit"]["robust_var"] == pytest.approx(1.0, abs=0.1)
@@ -171,23 +198,35 @@ def test_error_model_goes_empirical_with_a_warning_when_the_boxes_disagree(tmp_p
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             rec = calibrate_error_model(conn, tolerance=0.5)
-        assert (rec["a_source"], rec["b_source"]) == ("model", "model") and rec["tolerance"] == 0.5
+        assert (rec["a_source"], rec["b_source"]) == ("model", "model") and rec[
+            "tolerance"
+        ] == 0.5
     finally:
         conn.close()
 
 
-@pytest.mark.parametrize("k_read, k_photon, b_source", [(1.0, 1.4, "empirical"), (1.6, 1.0, "model")])
-def test_error_model_takes_B_from_the_photon_part_of_the_boxes(tmp_path, k_read, k_photon, b_source):
+@pytest.mark.parametrize(
+    "k_read, k_photon, b_source", [(1.0, 1.4, "empirical"), (1.6, 1.0, "model")]
+)
+def test_error_model_takes_B_from_the_photon_part_of_the_boxes(
+    tmp_path, k_read, k_photon, b_source
+):
     from probixi.io.errmodel import calibrate_error_model
 
-    conn = _db(tmp_path / "run.duckdb", share=(0.2, 0.9), k_read=k_read, k_photon=k_photon)
+    conn = _db(
+        tmp_path / "run.duckdb", share=(0.2, 0.9), k_read=k_read, k_photon=k_photon
+    )
     try:
         with pytest.warns(RuntimeWarning):
             rec = calibrate_error_model(conn)
         assert rec["ratio_b"] == pytest.approx(k_photon, rel=0.05)
         assert rec["b_source"] == b_source
-        assert rec["err_b"] == pytest.approx(2.0 * (rec["ratio_b"] if b_source == "empirical" else 1.0), rel=1e-12)
-        assert rec["a_source"] == "empirical"  # the boxes' scatter as a whole is off either way
+        assert rec["err_b"] == pytest.approx(
+            2.0 * (rec["ratio_b"] if b_source == "empirical" else 1.0), rel=1e-12
+        )
+        assert (
+            rec["a_source"] == "empirical"
+        )  # the boxes' scatter as a whole is off either way
         share = json.loads(rec["photon_share"])
         assert 0.2 < share["q05"] < share["q95"] < 0.9
     finally:
@@ -201,7 +240,11 @@ def test_error_model_leaves_B_unchecked_where_the_boxes_do_not_identify_it(tmp_p
     try:
         with pytest.warns(RuntimeWarning, match="noise model's A"):
             rec = calibrate_error_model(conn)
-        assert rec["ratio_b"] is None and rec["b_source"] == "model_unchecked" and rec["err_b"] == 2.0
+        assert (
+            rec["ratio_b"] is None
+            and rec["b_source"] == "model_unchecked"
+            and rec["err_b"] == 2.0
+        )
         assert rec["a_source"] == "empirical"
     finally:
         conn.close()
@@ -215,8 +258,13 @@ def test_error_model_keeps_the_noise_model_unchecked_with_too_few_boxes(tmp_path
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             rec = calibrate_error_model(conn)
-        assert (rec["a_source"], rec["b_source"]) == ("model_unchecked", "model_unchecked")
-        assert rec["ratio_a"] is None and rec["ratio_b"] is None and rec["n_boxes"] == 200
+        assert (rec["a_source"], rec["b_source"]) == (
+            "model_unchecked",
+            "model_unchecked",
+        )
+        assert (
+            rec["ratio_a"] is None and rec["ratio_b"] is None and rec["n_boxes"] == 200
+        )
         got = _law(conn)
         np.testing.assert_array_equal(got["err_a"], got["model_var"])
     finally:
@@ -229,7 +277,10 @@ def test_error_model_fits_whole_boxes_and_reports_the_masked_ones(tmp_path):
     conn = _db(tmp_path / "run.duckdb", masked=0.3)
     try:
         rec = calibrate_error_model(conn)
-        assert rec["ratio_a"] == pytest.approx(1.0, rel=0.02) and rec["n_boxes"] < 40_000 * 0.75
+        assert (
+            rec["ratio_a"] == pytest.approx(1.0, rel=0.02)
+            and rec["n_boxes"] < 40_000 * 0.75
+        )
         scatter = json.loads(rec["scatter"])["boxes"]
         assert scatter["masked"]["robust_var"] == pytest.approx(0.5, abs=0.05)
         assert scatter["whole"]["robust_var"] == pytest.approx(1.0, abs=0.05)
@@ -243,7 +294,11 @@ def test_error_model_takes_the_signal_gain_given(tmp_path):
     conn = _db(tmp_path / "run.duckdb", gain=3.0)
     try:
         rec = calibrate_error_model(conn, signal_gain=1.8)
-        assert rec["signal_gain"] == 1.8 and rec["signal_gain_source"] == "argument" and rec["err_b"] == 1.8
+        assert (
+            rec["signal_gain"] == 1.8
+            and rec["signal_gain_source"] == "argument"
+            and rec["err_b"] == 1.8
+        )
     finally:
         conn.close()
 
@@ -255,8 +310,12 @@ def test_error_model_skips_a_database_without_model_variance(tmp_path):
     try:
         conn.execute("UPDATE reflections SET model_var = NULL")
         assert calibrate_error_model(conn) is None
-        assert "err_a" not in {r[0] for r in conn.execute("DESCRIBE reflections").fetchall()}
-        assert "error_model" not in {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
+        assert "err_a" not in {
+            r[0] for r in conn.execute("DESCRIBE reflections").fetchall()
+        }
+        assert "error_model" not in {
+            r[0] for r in conn.execute("SHOW TABLES").fetchall()
+        }
     finally:
         conn.close()
 
