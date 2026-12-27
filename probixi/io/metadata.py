@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
@@ -252,14 +253,22 @@ def _stack_energies(
         node = f.get(e_path)
         if not isinstance(node, h5py.Dataset) or node.size != n_frames:
             return None
-        values = np.asarray(node[()], dtype=np.float64).ravel() * to_ev
-    return [float(v) for v in values]
+        values = np.asarray(node[()]).ravel()
+    return [float(v) * to_ev for v in values]
+
+
+def open_events(path: PathLike) -> h5py.File:
+    # one dataset per frame: HDF5 finds each with small reads, slow on a network disk,
+    # so files up to 8 GB are read whole
+    whole = os.path.getsize(path) <= 8 << 30
+    opts = {"driver": "core", "backing_store": False} if whole else {}
+    return h5py.File(path, "r", **opts)
 
 
 def _scan_events(path: Path, pattern: str, geometry: Geometry) -> H5Info:
     energy = geometry.parameters.get("photon_energy")
     energies = None
-    with h5py.File(path, "r") as f:
+    with open_events(path) as f:
         events = match_events(f, pattern)
         if not events:
             raise ValueError(f"no datasets match {pattern!r} in {path}")

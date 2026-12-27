@@ -1,2 +1,2 @@
 # The release this source tree is; pyproject.toml carries the same string
-__version__ = "0.10.4"
+__version__ = "0.12.0"

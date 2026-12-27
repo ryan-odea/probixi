@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from .assemble import assemble_batch
+from .metadata import open_events
 
 
 class Unsupported(ValueError):
@@ -390,9 +391,9 @@ class _Files(ExitStack):
         self.files, self.datasets, self.fds = {}, {}, {}
         self.callback(lambda: [os.close(fd) for fd in self.fds.values()])
 
-    def file(self, filename):
+    def file(self, filename, opener=h5py.File):
         if filename not in self.files:
-            self.files[filename] = self.enter_context(h5py.File(filename, "r"))
+            self.files[filename] = self.enter_context(opener(filename))
         return self.files[filename]
 
     def dataset(self, filename, name):
@@ -437,6 +438,8 @@ def _frame_reads(entries, chosen, ranges, strict, stack):
             sources = []
             for info, first, last in group:
                 if info.events is not None:
+                    if 2 * (last - first) > len(info.events):
+                        files.file(info.filename, open_events)
                     sources += [
                         (files.dataset(info.filename, info.dataset.replace("%", n)), 0)
                         for n in info.events[first:last]

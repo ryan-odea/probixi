@@ -20,7 +20,6 @@ from .writer import (
     A_INV_TO_NM_INV,
     _panel_bounds,
     _profile_radius,
-    _reflection_flags,
     _StreamWriter,
 )
 
@@ -99,6 +98,32 @@ _REFLECTION_COLUMNS = (
     "background_model_var",
     "n_masked",
     "n_overlap",
+    "model_var",
+    "model_var_photon",
+)
+
+# IndexResult.predicted_* that a result may lack, NULL then
+_REFLECTION_EXTRAS = (
+    "n_pixels",
+    "bg_model",
+    "bg_model_var",
+    "n_masked",
+    "n_overlap",
+    "model_var",
+    "model_var_photon",
+)
+
+_NULL_BOX_COLUMNS = (
+    "frame_id",
+    "fs",
+    "ss",
+    "panel",
+    "n_pixels",
+    "n_masked",
+    "background_model",
+    "excess",
+    "model_var",
+    "model_var_photon",
 )
 
 _PANEL_COLUMNS = ("name", "min_fs", "max_fs", "min_ss", "max_ss")
@@ -115,6 +140,7 @@ _PEAK_COLUMNS = (
 
 #: largest enrich_p in the model-variance fit; --enrich-alpha default, TorchSX gate
 MODEL_VAR_ALPHA = 1e-3
+MODEL_VAR_SEED = 1988  # --random-seed default
 
 _SCHEMA = """
 CREATE TABLE geometry (
@@ -251,7 +277,22 @@ CREATE TABLE reflections (
     background_model  DOUBLE,
     background_model_var DOUBLE,
     n_masked          INTEGER,
-    n_overlap         INTEGER
+    n_overlap         INTEGER,
+    model_var         DOUBLE,
+    model_var_photon  DOUBLE
+);
+
+CREATE TABLE null_boxes (
+    frame_id          VARCHAR,
+    fs                DOUBLE,
+    ss                DOUBLE,
+    panel             VARCHAR,
+    n_pixels          INTEGER,
+    n_masked          INTEGER,
+    background_model  DOUBLE,
+    excess            DOUBLE,
+    model_var         DOUBLE,
+    model_var_photon  DOUBLE
 );
 
 CREATE TABLE peaks (
@@ -270,6 +311,7 @@ CREATE INDEX idx_reflections_frame ON reflections(frame_id);
 CREATE INDEX idx_reflections_crystal ON reflections(crystal_id);
 CREATE INDEX idx_crystals_frame ON crystals(frame_id);
 CREATE INDEX idx_peaks_frame ON peaks(frame_id);
+CREATE INDEX idx_null_boxes_frame ON null_boxes(frame_id);
 """
 
 
@@ -368,6 +410,8 @@ class DuckDBOffloader(_StreamWriter):
     error_model : bool, default True
         After that, write each reflection's error model (``err_a``, ``err_b``)
         with :func:`~probixi.io.errmodel.calibrate_error_model`.
+    random_seed : int, default 1988
+        Seed of the reflections drawn for both fits.
 
     Notes
     -----
@@ -394,6 +438,7 @@ class DuckDBOffloader(_StreamWriter):
         calibrate_model_var: bool = True,
         calibrate_alpha: Optional[float] = MODEL_VAR_ALPHA,
         error_model: bool = True,
+        random_seed: int = MODEL_VAR_SEED,
     ):
         super().__init__(
             path,
@@ -411,6 +456,7 @@ class DuckDBOffloader(_StreamWriter):
         self.calibrate_alpha = calibrate_alpha
         self.model_var_scale: Optional[float] = None
         self.error_model = bool(error_model)
+        self.random_seed = int(random_seed)
         self.error_model_record: Optional[dict] = None
         self._crystal_rows: list[tuple] = []
         self._frame_range = frame_range
@@ -418,6 +464,7 @@ class DuckDBOffloader(_StreamWriter):
         self._frame_rows: list[tuple] = []
         self._refl_chunks: list[tuple] = []
         self._peak_chunks: list[tuple] = []
+        self._null_chunks: list[tuple] = []
         self._n_refl = 0
         self._n_peak = 0
         self._seen: set[int] = set()
@@ -450,13 +497,13 @@ class DuckDBOffloader(_StreamWriter):
             self._write_calibration()
             if self.calibrate_model_var and exc[0] is None:
                 self.model_var_scale = calibrate_model_variance(
-                    self._conn, alpha=self.calibrate_alpha
+                    self._conn, alpha=self.calibrate_alpha, seed=self.random_seed
                 )
                 if self.error_model:
                     from .errmodel import calibrate_error_model
 
                     self.error_model_record = calibrate_error_model(
-                        self._conn, alpha=self.calibrate_alpha
+                        self._conn, alpha=self.calibrate_alpha, seed=self.random_seed
                     )
             self._conn.execute(_INDEXES)
         finally:
@@ -538,6 +585,8 @@ class DuckDBOffloader(_StreamWriter):
             scale_sigma=crystals[0].scale_sigma if crystals else None,
         )
         self._peak_chunks.append((fid, peaks))
+        if crystals and crystals[0].null_boxes is not None:
+            self._null_chunks.append((fid, _to_array(crystals[0].null_boxes)))
         self._refl_chunks += refl_chunks
         self._crystal_rows += crystal_rows
         self._frame_rows.append(frame)
@@ -604,7 +653,7 @@ class DuckDBOffloader(_StreamWriter):
             return
         batch = copy.copy(self)
         self._frame_rows, self._crystal_rows = [], []
-        self._refl_chunks, self._peak_chunks = [], []
+        self._refl_chunks, self._peak_chunks, self._null_chunks = [], [], []
         self._recip_scale = {}
         self._n_refl = self._n_peak = 0
         self._inserting = self._inserter.submit(batch._flush)
@@ -687,7 +736,7 @@ class DuckDBOffloader(_StreamWriter):
         )
 
     def _reflections(self, result: "IndexResult") -> tuple:
-        # pos (2, N), hkl (3, N), I/sigma/peak/bg (4, N), extras (5, N); NaN unrecorded
+        # pos (2, N), hkl (3, N), I/sigma/peak/bg (4, N), extras (7, N); NaN unrecorded
         if result.predicted_hkl is not None:
             assert (
                 result.predicted_positions is not None
@@ -708,16 +757,17 @@ class DuckDBOffloader(_StreamWriter):
                     ]
                 )
             )
-            extras = _reflection_extras(result)
-            extras = np.array(extras) if extras else np.full((3, pos.shape[1]), np.nan)
-            flags = _reflection_flags(result)
-            flags = np.array(flags) if flags else np.full((2, pos.shape[1]), np.nan)
-            extras = np.vstack([extras, flags])
+            extras = np.array(
+                [
+                    _nan_array(getattr(result, "predicted_" + c), pos.shape[1])
+                    for c in _REFLECTION_EXTRAS
+                ]
+            )
         else:
             indexed = _to_array(result.indexed_mask, dtype=bool)
             pos = _to_array(result.positions)[indexed].T
             hkl = _to_array(result.hkl, dtype=np.int64)[indexed].T
-            zero = np.zeros(pos.shape[1])
+            zero = np.zeros(pos.shape[1], dtype=np.float32)
             vals = np.array(
                 [
                     _to_array(result.intensities)[indexed],
@@ -726,7 +776,7 @@ class DuckDBOffloader(_StreamWriter):
                     zero,
                 ]
             )
-            extras = np.full((5, pos.shape[1]), np.nan)
+            extras = np.full((7, pos.shape[1]), np.nan, dtype=np.float32)
         # an integrated disk with no usable pixel (sigma 0) is kept, flagged
         keep = np.isfinite(vals[1])
         if result.predicted_hkl is None:
@@ -855,6 +905,7 @@ class DuckDBOffloader(_StreamWriter):
             ("crystals", _columns(_CRYSTAL_COLUMNS, self._crystal_rows)),
             ("reflections", self._refl_table()),
             ("peaks", peaks),
+            ("null_boxes", self._null_table()),
         ):
             if columns:
                 self._insert(table, columns)
@@ -862,6 +913,7 @@ class DuckDBOffloader(_StreamWriter):
         self._crystal_rows.clear()
         self._refl_chunks.clear()
         self._peak_chunks.clear()
+        self._null_chunks.clear()
         self._recip_scale.clear()
         self._n_refl = self._n_peak = 0
 
@@ -893,7 +945,9 @@ class DuckDBOffloader(_StreamWriter):
         cid, fid, pos, hkl, vals, extras = zip(*self._refl_chunks)
         n = [p.shape[1] for p in pos]
         row, col = np.concatenate(pos, axis=1)
-        n_pix, bg_model, bg_var, n_masked, n_overlap = np.concatenate(extras, axis=1)
+        n_pix, bg_model, bg_var, n_masked, n_overlap, model_var, model_var_photon = (
+            np.concatenate(extras, axis=1)
+        )
         recorded = ~np.isnan(n_pix)
         columns = (
             np.repeat(cid, n),
@@ -909,8 +963,32 @@ class DuckDBOffloader(_StreamWriter):
             (bg_var, np.isfinite(bg_var)),
             _int_column(n_masked),
             _int_column(n_overlap),
+            (model_var, np.isfinite(model_var)),
+            (model_var_photon, np.isfinite(model_var_photon)),
         )
         return dict(zip(_REFLECTION_COLUMNS, columns))
+
+    def _null_table(self) -> dict:
+        if not self._null_chunks:
+            return {}
+        fid, chunks = zip(*self._null_chunks)
+        n = [c.shape[1] for c in chunks]
+        row, col, npix, nmask, bg_model, excess, model_var, model_var_photon = (
+            np.concatenate(chunks, axis=1)
+        )
+        columns = (
+            np.repeat(fid, n),
+            col + 0.5,
+            row + 0.5,
+            self._panels_for(col, row),
+            _int_column(npix),
+            _int_column(nmask),
+            (bg_model, np.isfinite(bg_model)),
+            (excess, np.isfinite(excess)),
+            (model_var, np.isfinite(model_var)),
+            (model_var_photon, np.isfinite(model_var_photon)),
+        )
+        return dict(zip(_NULL_BOX_COLUMNS, columns))
 
     def _panels_for(self, fs: np.ndarray, ss: np.ndarray) -> np.ndarray:
         if not self._panels:
@@ -960,25 +1038,14 @@ class DuckDBOffloader(_StreamWriter):
             start = stop + 1
 
 
-def _to_array(t, n: int = 0, dtype=np.float64) -> np.ndarray:
+def _to_array(t, n: int = 0, dtype=np.float32) -> np.ndarray:
     if t is None:
         return np.zeros(n, dtype=dtype)
     return t.detach().cpu().numpy().astype(dtype)
 
 
-def _reflection_extras(result) -> tuple:
-    cols = (
-        result.predicted_n_pixels,
-        result.predicted_bg_model,
-        result.predicted_bg_model_var,
-    )
-    if any(c is None for c in cols):
-        return ()
-    return tuple(c.detach().cpu().tolist() for c in cols)
-
-
 def _nan_array(t, n: int) -> np.ndarray:
-    return np.full(n, np.nan) if t is None else _to_array(t)
+    return np.full(n, np.nan, dtype=np.float32) if t is None else _to_array(t)
 
 
 def _int_column(values: np.ndarray) -> tuple:
@@ -1021,7 +1088,6 @@ def _unindexed_frame_row(
 
 
 MODEL_VAR_SAMPLE = 2_000_000
-MODEL_VAR_SEED = 1988
 MODEL_VAR_MIN_OBS = 1000
 MODEL_VAR_RANGE = (0.05, 20.0)
 MODEL_VAR_ITERS = 8
@@ -1037,8 +1103,8 @@ def fit_model_var_scale(
     gain: float,
 ) -> Optional[float]:
     # sigma^2 = k var_bg + gain max(I, 0), in ADU; the sample must carry little signal
-    im = np.asarray(intensity_model, dtype=np.float64)
-    vb = np.asarray(var_bg, dtype=np.float64)
+    im = np.asarray(intensity_model, dtype=np.float32)
+    vb = np.asarray(var_bg, dtype=np.float32)
     ok = np.isfinite(im) & np.isfinite(vb) & (vb > 0)
     im, vb = im[ok], vb[ok]
     if im.size < MODEL_VAR_MIN_OBS:
@@ -1091,6 +1157,7 @@ def calibrate_model_variance(
     conn,
     *,
     alpha: Optional[float] = MODEL_VAR_ALPHA,
+    seed: int = MODEL_VAR_SEED,
 ) -> Optional[float]:
     # k comes from unmasked reflections past their crystal's limit, to the run's limit
     tables = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
@@ -1127,7 +1194,7 @@ def calibrate_model_variance(
                   AND r.background_model_var > 0
                   AND coalesce(r.n_masked, 0) = 0 AND coalesce(r.n_overlap, 0) = 0
             ) AS past_limit
-            USING SAMPLE reservoir({MODEL_VAR_SAMPLE} ROWS) REPEATABLE ({MODEL_VAR_SEED})
+            USING SAMPLE reservoir({MODEL_VAR_SAMPLE} ROWS) REPEATABLE ({int(seed)})
             """,
             [float(n_bg), 10.0 / float(cut), *params],
         ).fetchnumpy()

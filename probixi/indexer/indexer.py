@@ -12,6 +12,8 @@ from ..peakfinding.peaks import PeakResult
 from .forward import detector_to_q
 from .integrate import (
     A_INV_TO_NM_INV,
+    NoiseTerms,
+    Rings,
     annulus_for_disk,
     disk_overlap_counts,
     falloff_resolution_limit,
@@ -30,9 +32,8 @@ from .seed import sphere_seed_candidates
 MIN_PEAKS_TO_INDEX = 5
 # Element type of an IndexStream: one lattice, or one frame carrying several.
 _ResultT = TypeVar("_ResultT", "IndexResult", "FrameIndexResult")
-# Peeling: same-lattice tolerance (relative Frobenius, any setting), min peaks per side
+# Peeling: same-lattice tolerance (relative Frobenius, any setting)
 DUPLICATE_LATTICE_TOL = 0.02
-MIN_PEAKS_PER_LATTICE = 6
 # (disk, annulus inner, outer) px for a few-pixel spot, when calibrate() did not run
 FALLBACK_RADII = (3.0, 4.0, 7.36)
 
@@ -193,6 +194,9 @@ class IndexResult:
     predicted_bg_model_var: Optional[Tensor] = None
     predicted_n_masked: Optional[Tensor] = None
     predicted_n_overlap: Optional[Tensor] = None
+    predicted_model_var: Optional[Tensor] = None
+    predicted_model_var_photon: Optional[Tensor] = None
+    null_boxes: Optional[Tensor] = None  # (8, K), rows as the null_boxes table
     peak_n_masked: Optional[Tensor] = None
     diffraction_limit: Optional[float] = None
     falloff_limit: Optional[float] = None
@@ -300,13 +304,6 @@ class SeedConfig:
     def __post_init__(self) -> None:
         if self.max_lattices < 1:
             raise ValueError("max_lattices must be positive")
-        if (
-            self.max_index_peaks is not None
-            and self.max_index_peaks < MIN_PEAKS_PER_LATTICE
-        ):
-            raise ValueError(
-                f"max_index_peaks must be at least {MIN_PEAKS_PER_LATTICE}"
-            )
         for name in ("rank_sigma", "peel_radius"):
             value = getattr(self, name)
             if value is not None and (not math.isfinite(value) or value <= 0):
@@ -401,6 +398,10 @@ class IntegrateConfig:
         ``(disk, annulus_in, annulus_out)`` in pixels, in place of the radii
         measured at calibration. Use it to give every part of a split run the
         same disk.
+    null_boxes : int
+        Spot-free positions per integrated frame integrated as the reflections
+        are, with the radii of the nearest prediction: the sample on which the
+        error model checks ``err_a`` and ``err_b`` (``io.errmodel``). 0 disables.
     """
 
     enabled: bool = True
@@ -420,6 +421,7 @@ class IntegrateConfig:
     aperture_tolerance: float = 0.02
     shell_disk: bool = True
     radii: Optional[tuple[float, float, float]] = None
+    null_boxes: int = 32
 
 
 @dataclass
@@ -654,6 +656,9 @@ class Indexer:
         self.target_cell = target_cell
         self.seed = seed or SeedConfig()
         self.refine = refine or RefineConfig()
+        cap, least = self.seed.max_index_peaks, self.refine.min_indexed
+        if cap is not None and cap < least:
+            raise ValueError(f"max_index_peaks must be at least min_indexed ({least})")
         self.cell_match = cell_match or CellMatchConfig()
         self.integrate = integrate or IntegrateConfig()
         self.dtype = torch.float32
@@ -661,6 +666,7 @@ class Indexer:
         self._geometry_gain = geometry.get("adu_per_photon")
         self._measured_gain: Optional[float] = None
         self._bg_annulus_pixels: Optional[float] = None
+        self.noise_terms = NoiseTerms()
         self._measured_radii: Optional[tuple[float, float, float]] = None
         self._resolved_aperture: Optional[str] = None
         self._q_max: Optional[float] = None
@@ -1054,8 +1060,8 @@ class Indexer:
         """Index up to ``SeedConfig.max_lattices`` lattices per frame.
 
         After each search the peaks an accepted lattice explains are removed,
-        and the rest are searched again while at least six peaks remain on
-        each side.
+        and the rest are searched again while at least
+        ``RefineConfig.min_indexed`` peaks remain on each side.
 
         Parameters
         ----------
@@ -1124,8 +1130,8 @@ class Indexer:
                     self.seed.peel_radius or self.q_tolerance
                 )
                 if (
-                    int(assigned.sum()) >= MIN_PEAKS_PER_LATTICE
-                    and int((~assigned).sum()) >= MIN_PEAKS_PER_LATTICE
+                    int(assigned.sum()) >= self.refine.min_indexed
+                    and int((~assigned).sum()) >= self.refine.min_indexed
                 ):
                     next_remaining[i] = tuple(
                         None if v is None else v[~assigned] for v in remaining[i]
@@ -1225,6 +1231,16 @@ class Indexer:
                         for r in crystals
                         if r.enrich_p is not None and r.enrich_p <= enrich_alpha
                     ]
+                if self.integrate.null_boxes > 0 and crystals and b["mean"] is not None:
+                    self._null_boxes(
+                        crystals,
+                        b["pos"],
+                        b["excess"],
+                        b["var"],
+                        b["mask"],
+                        b["mean"],
+                        b["idx"],
+                    )
                 self._flag_overlaps(crystals)
                 stats.indexed += bool(crystals)
                 stats.crystals += len(crystals)
@@ -1384,6 +1400,78 @@ class Indexer:
             return float(self._geometry_gain)
         return 1.0
 
+    def _signal_gain(self) -> float:
+        # ADU per photon of a whole-spot sum: a measured pixel gain times 1 + 2 sum rho
+        if (
+            self.integrate.adu_per_photon is None
+            and self._measured_gain is not None
+            and self._measured_gain > 0
+        ):
+            return float(self._measured_gain) * (
+                1.0 + 2.0 * sum(r for _, r in self.noise_terms.rho)
+            )
+        return self._adu_per_photon()
+
+    #: candidates drawn per spot-free box kept, and the seed of the draw
+    NULL_CANDIDATES, NULL_SEED = 4, 1729
+
+    def _rings(self, positions, excess, var, mask, mean, radii) -> Rings:
+        return integrate_rings(
+            positions,
+            excess,
+            var,
+            mean=mean.to(excess.dtype) if mean is not None else None,
+            pixel_valid=mask,
+            adu_per_photon=self._signal_gain(),
+            n_bg=self._bg_annulus_pixels,
+            radii=radii,
+            noise=self.noise_terms,
+        )
+
+    def _null_boxes(self, crystals, peaks, excess, var, mask, mean, index) -> None:
+        # integrate.null_boxes spot-free positions of one frame, for the error model check
+        active = [r for r in crystals if r._integration_radius is not None]
+        if not active or not sum(len(r._integration_radius) for r in active):
+            return
+        spots = torch.cat([r._integration_positions for r in active])
+        radii = annulus_for_disk(
+            torch.cat([r._integration_radius for r in active]), self._radii()
+        )
+        (H, W), dev = excess.shape, excess.device
+        R = math.ceil(float(radii[2].max())) + math.ceil(float(radii[0].max())) + 1
+        if min(H, W) <= 2 * R:
+            return
+        K = self.integrate.null_boxes
+        g = torch.Generator(device=dev).manual_seed(self.NULL_SEED + int(index or 0))
+        n = (K * self.NULL_CANDIDATES,)
+        rr = torch.randint(R, H - R, n, device=dev, generator=g)
+        cc = torch.randint(R, W - R, n, device=dev, generator=g)
+        ok = mask[rr, cc] if mask is not None else torch.ones_like(rr, dtype=torch.bool)
+        at = torch.stack([rr, cc], -1).to(spots)
+        near = torch.cdist(at, spots).min(1)
+        ok = ok & (near.values > R)
+        if len(peaks):
+            ok &= torch.cdist(at, peaks.to(at)).amin(1) > R
+        take = torch.where(ok)[0][:K]
+        if not len(take):
+            return
+        box = self._rings(
+            at[take], excess, var, mask, mean, [r[near.indices[take]] for r in radii]
+        )
+        boxes = torch.stack(
+            [
+                *box.positions.T,
+                box.n_pixels.to(at),
+                box.n_masked.to(at),
+                box.bg_model,
+                box.intensity + box.n_pixels * box.background - box.bg_model,
+                box.model_var,
+                box.model_var_photon,
+            ]
+        )
+        for r in crystals:
+            r.null_boxes = boxes
+
     def _integrate_result(
         self,
         result: IndexResult,
@@ -1451,30 +1539,14 @@ class Indexer:
                 "bg_model_var",
                 "n_masked",
                 "n_overlap",
+                "model_var",
+                "model_var_photon",
             ):
                 setattr(result, "predicted_" + name, excess.new_empty(0))
             return
         radii = self._reflection_radii(pred.resolution.to(excess.dtype))
-        (
-            positions,
-            intensity,
-            sigma,
-            peak,
-            background,
-            n_pix,
-            bg_model,
-            bg_var,
-            n_masked,
-        ) = integrate_rings(
-            positions,
-            excess,
-            var,
-            mean=mean.to(excess.dtype) if mean is not None else None,
-            pixel_valid=valid_mask,
-            adu_per_photon=self._adu_per_photon(),
-            n_bg=self._bg_annulus_pixels,
-            radii=radii,
-        )
+        rings = self._rings(positions, excess, var, valid_mask, mean, radii)
+        positions, intensity, sigma, *extras = rings
         peak_res_nm = None
         if result.positions.numel() > 0:
             peak_q = detector_to_q(result.positions.to(excess.dtype), geometry)
@@ -1542,12 +1614,8 @@ class Indexer:
         result.predicted_positions = positions[keep]
         result.predicted_intensities = intensity[keep]
         result.predicted_sigmas = sigma[keep]
-        result.predicted_peak = peak[keep]
-        result.predicted_background = background[keep]
-        result.predicted_n_pixels = n_pix[keep]
-        result.predicted_bg_model = bg_model[keep]
-        result.predicted_bg_model_var = bg_var[keep]
-        result.predicted_n_masked = n_masked[keep]
+        for name, value in zip(Rings._fields[3:], extras):
+            setattr(result, "predicted_" + name, value[keep])
         result._integration_positions = positions
         result._integration_radius = torch.as_tensor(
             radii[0], dtype=positions.dtype, device=positions.device

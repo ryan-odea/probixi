@@ -7,7 +7,7 @@ import threading
 import warnings
 from collections.abc import Sized
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import chain, islice
 from pathlib import Path
 from typing import Iterable, Iterator, Literal, Optional, Sequence, Union
@@ -30,6 +30,7 @@ from .indexer import (
 from .indexer.forward import _lab_xy_pixels, _panel_bases, detector_to_q
 from .indexer.indexer import MIN_PEAKS_TO_INDEX
 from .indexer.integrate import (
+    NoiseTerms,
     choose_aperture,
     nearest_neighbour_distance,
     radii_from_profile,
@@ -59,7 +60,14 @@ from .peakfinding.noise import (
     calibrate_threshold,
     fit_photon_transfer,
 )
+from .peakfinding.noise.file_fit import FileFit, fit_file
 from .peakfinding.noise.model import flag_regions, value_ok
+from .peakfinding.noise.radial_frame import (
+    FIT_FRAMES,
+    FrameRadialNoise,
+    RadialScale,
+)
+from .peakfinding.peaks.neighborhood import LOCAL_INNER, LOCAL_OUTER, annulus_count
 
 PathLike = Union[str, Path]
 
@@ -92,7 +100,8 @@ _CLEN_MIN_SHIFT = 1e-3  # a camera-length re-fit must exceed 0.1% (relative)
 _CLEN_MIN_Z = 5.0  # and five standard errors
 _CLEN_MAX_RESIDUAL_PX = 6.0  # radial residual beyond which a peak is an outlier
 _CLEN_MAX_ROUNDS = 3
-_FRAME_CACHE_RESERVE = 0.25  # device memory fraction seed frames leave free
+_FRAME_CACHE_RESERVE = 0.25  # device memory fraction cached frames leave free
+MIN_FILE_FRAMES = 100  # by_file joins a file to the one before that has fewer frames
 
 
 # --- BEGIN GENERATED CITATION ---
@@ -102,7 +111,7 @@ _CITATION = r"""
   author    = {Ryan O'Dea and Michal Kepa and Tobias Weinert},
   booktitle = {AI for Accelerated Materials Design - NeurIPS 2026},
   year      = {2026},
-  version   = {0.10.4},
+  version   = {0.12.0},
   url       = {https://openreview.net/forum?id=5UuCD5Qy54}
 }
 """
@@ -225,6 +234,23 @@ class Probixi:
     noise_mode : {"online", "per_frame"}, default "online"
         ``online`` keeps updating the background after calibration;
         ``per_frame`` rebuilds it for each frame.
+    radial_noise : bool, default False
+        Model each frame's background as its own ring profile over a per-pixel
+        model (response, read variance, gain, neighbour correlations) fitted to
+        the seed frames, refitted at each ``recalibrate_every`` boundary; the
+        stream then stops updating the running model (docs/overview/peakfinding.md).
+    by_file : bool, default False
+        Fit the background to each file on its own frames and freeze it over that
+        file. The run constants are calibrated on the first files, as many as hold
+        the seed frames, or with ``recalibrate_every`` on the first of each block,
+        instead of frames drawn from the whole run (docs/overview/peakfinding.md,
+        "File by file").
+    radial_frames : int, default 400
+        Most frames that fit the radial model's per-pixel constants: spread over
+        each file under ``by_file``, else drawn at random from the run (or the
+        recalibration segment). Blanks among them give the read variance.
+    fit_batch : int, default 16
+        Frames per GPU call of that fit.
     warmup_frames : int, default 16
         Frames seen before zero-variance pixels are masked as dead.
     noise_decay : float, default 1.0
@@ -251,8 +277,8 @@ class Probixi:
         sample's median; 0 disables.
     frame_screen_frac : float, default 0.1
         Withhold frames whose mean level is below this fraction of the run's
-        from the running background and list them in ``screened_frames``;
-        0 disables (``--force-all``).
+        from the background and list them in ``screened_frames``; 0 disables
+        (``--force-all``).
     flux_variance : bool or None, default None
         Whiten each pixel against the variance a fitted photon-transfer curve
         predicts at the frame's own level. None decides at calibration: on when
@@ -304,6 +330,10 @@ class Probixi:
     mask_file: Optional[PathLike] = None
 
     noise_mode: Literal["per_frame", "online"] = "online"
+    radial_noise: bool = False
+    by_file: bool = False
+    radial_frames: int = FIT_FRAMES
+    fit_batch: int = 16
     warmup_frames: int = 16
     noise_decay: float = 1.0
     finder_kappa: float = 10.0
@@ -354,6 +384,8 @@ class Probixi:
     _frame_scales: dict = field(default_factory=dict, init=False, repr=False)
     _calibration_options: dict = field(default_factory=dict, init=False, repr=False)
     _calibration_boundary: int = field(default=0, init=False, repr=False)
+    _span: Optional[tuple[int, int]] = field(default=None, init=False, repr=False)
+    noise_fit: Optional[FileFit] = field(default=None, init=False, repr=False)
     _h5_mask: Optional[Tensor] = field(default=None, init=False, repr=False)
     _h5_mask_loaded: bool = field(default=False, init=False, repr=False)
     _beamstop_qmin: Optional[float] = field(default=None, init=False, repr=False)
@@ -382,6 +414,9 @@ class Probixi:
                 device=self.device,
             )
             self.indexer.frame_wavelengths = _frame_wavelengths(m)
+        if self.by_file:
+            # a cell re-centred on the way would make a file depend on those before it
+            self.cell_calibrate_rounds = 0
 
     @property
     def integration_radii(self) -> Optional[tuple[float, float, float]]:
@@ -430,7 +465,7 @@ class Probixi:
             return None
         return dict(
             radii=tuple(float(r) for r in self.indexer._radii()),
-            adu_per_photon=self.indexer._adu_per_photon(),
+            adu_per_photon=self.indexer._signal_gain(),
             bg_annulus_pixels=self.indexer._bg_annulus_pixels,
             aperture=self.indexer._aperture(),
             shell_radii=(
@@ -595,10 +630,85 @@ class Probixi:
             indices=indices,
         )
 
-    def _sample_frame_indices(self, k: int, exclude: Iterable[int] = ()) -> list[int]:
+    def _sample_frame_indices(
+        self,
+        k: int,
+        exclude: Iterable[int] = (),
+        span: Optional[tuple[int, int]] = None,
+    ) -> list[int]:
         skip = set(exclude)
-        pool = [i for i in range(int(self.metadata.n_frames)) if i not in skip]
+        if span is None and self.by_file:
+            span = self._span
+        lo, hi = span or (0, int(self.metadata.n_frames))
+        pool = [
+            i for i in range(lo, min(hi, int(self.metadata.n_frames))) if i not in skip
+        ]
         return sorted(random.Random(self.random_seed).sample(pool, min(k, len(pool))))
+
+    def _file_spans(self) -> list[tuple[int, int]]:
+        # run frames [first, stop) of each file; files of few frames are taken together
+        spans: list[tuple[int, int]] = []
+        name, stop = None, 0
+        for info in self.metadata.files.values():
+            start, stop = stop, stop + int(info.n_frames)
+            if spans and (
+                info.filename == name or start - spans[-1][0] < MIN_FILE_FRAMES
+            ):
+                spans[-1] = (spans[-1][0], stop)
+            else:
+                spans.append((start, stop))
+            name = info.filename
+        return spans
+
+    def _open_file(self, span: tuple[int, int]) -> "_FrameSource":
+        # the frames of one file, the background fitted to them
+        source = _FrameSource(self, range(*span))
+        self._fit_file(source.fill(), views=False)
+        self._sync_integration_noise()
+        return source
+
+    def _fit_file(self, source: "_FrameSource", views: bool = True) -> None:
+        n_fit, blank = self.radial_frames, self.frame_screen_frac
+        self.noise_fit = fit_file(
+            self.noise, source, views, n_fit, blank, self.fit_batch
+        )
+
+    def _segments(
+        self, frames, start_index: int, every: Optional[int]
+    ) -> Iterator[tuple[int, Iterable[Tensor]]]:
+        # (first index, frames) up to the next file or recalibration, the model ready
+        if isinstance(frames, range):
+            start_index = frames.start
+            if self.by_file:
+                yield from self._file_segments(frames, every)
+                return
+            frames = self.frames(frames.start, frames.stop)
+        if not every:
+            yield start_index, frames
+            return
+        # a boundary can fall inside a batch: schedules split batches
+        source = _single(frames)
+        index = start_index
+        for first in source:
+            boundary = index // every * every
+            if boundary != self._calibration_boundary:
+                self._recalibrate(boundary, (boundary, boundary + every))
+            yield index, chain((first,), islice(source, boundary + every - index - 1))
+            index = boundary + every
+
+    def _file_segments(self, frames: range, every: Optional[int]) -> Iterator[tuple]:
+        spans = self._file_spans()
+        mine = [s for s in spans if s[0] < frames.stop and s[1] > frames.start]
+        for lo, hi in mine:
+            boundary = lo // every * every if every else 0
+            if every and boundary != self._calibration_boundary:
+                # from the block's first file on, so every worker calibrates alike
+                first = next(s for s in spans if s[0] >= boundary)
+                self._recalibrate(boundary, (first[0], boundary + every))
+            part = range(max(lo, frames.start), min(hi, frames.stop))
+            source = self._open_file((lo, hi)).subset(part)
+            yield part.start, source
+            source._cache.clear()  # before the next file is read
 
     def _frames_at(self, indices: Iterable[int]) -> Iterator[Tensor]:
         # One reader over every index in order with contiguous runs read as ranges
@@ -674,6 +784,8 @@ class Probixi:
             The written image path.
         """
         idx = self._resolve_frame_index(frame)
+        if self.by_file:  # drawn against its own file's background
+            self._open_file(next(s for s in self._file_spans() if idx < s[1]))
         image = next(iter(self.frames(start=idx, stop=idx + 1)))
         pk = None
         refl = None
@@ -731,7 +843,8 @@ class Probixi:
             for r0, r1, c0, c1 in panels:
                 covered[r0:r1, c0:c1] = True
             valid &= covered
-        self._noise = NoiseModel(
+        model = FrameRadialNoise if self.radial_noise else NoiseModel
+        self._noise = model(
             frame_size=frame_size,
             mode=self.noise_mode,
             decay=self.noise_decay,
@@ -1022,6 +1135,11 @@ class Probixi:
         Probixi
             Self.
         """
+        if self.radial_noise or self.by_file:
+            source = _FrameSource.of(self, frames).fill()
+            self._ensure_built(source.stack([0])[0])
+            self._fit_file(source)
+            return self
         for item in frames:
             self._ensure_built(item)
             self._update_noise(item)
@@ -1134,7 +1252,7 @@ class Probixi:
                     n_seed, seed_frames, target_noise_peaks, threshold_opts, **opts
                 )
         finally:
-            self._read_engine = None
+            self._read_engine = self._span = None
 
     def _calibrate(
         self,
@@ -1147,11 +1265,19 @@ class Probixi:
         seed_indices: list[int] = []
         levels_at: dict[int, float] = {}
         seed: Union[Sized, Iterable[Tensor]]
+        file = None
+        if self.by_file:
+            # files from the first on until they hold the seed frames asked for
+            lo, stop = self._span or (0, int(self.metadata.n_frames))
+            ends = [hi for at, hi in self._file_spans() if lo <= at < stop]
+            self._span = lo, next((hi for hi in ends if hi - lo >= n_seed), ends[-1])
+            file = _FrameSource(self, range(*self._span)).fill()
+        draw = file.subset if file is not None else partial(_FrameSource, self)
         if seed_frames is not None:
             seed = seed_frames if isinstance(seed_frames, Sized) else list(seed_frames)
         elif self.seed_level_frac > 0.0:
             cand = self._sample_frame_indices(n_seed * _SEED_LEVEL_OVERSAMPLE)
-            pool = _FrameSource(self, cand)
+            pool = draw(cand)
             levels = [self._frame_level(f) for f in pool]
             levels_at = dict(zip(cand, levels))
             floor = _blank_seed_floor(levels, self.seed_level_frac)
@@ -1169,14 +1295,14 @@ class Probixi:
             del pool
         else:
             seed_indices = self._sample_frame_indices(n_seed)
-            seed = _FrameSource(self, seed_indices)
+            seed = draw(seed_indices)
         if not seed:
             raise ValueError("no seed frames available to calibrate on")
         self.n_seed_frames = len(seed)
         if seed_frames is None and len(seed) < n_seed:
             warnings.warn(
-                f"calibrating on all {len(seed)} frames of the run, fewer than the "
-                f"{n_seed} seed frames asked for",
+                f"calibrating on {len(seed)} usable frames, fewer than the {n_seed} "
+                "seed frames asked for",
                 stacklevel=2,
             )
         self._calibration_options = dict(
@@ -1185,6 +1311,16 @@ class Probixi:
             threshold_opts=threshold_opts,
             **opts,
         )
+        noise_frames: Union[Sized, Iterable[Tensor]] = seed
+        if self.radial_noise:
+            # the per-frame model follows the level itself: no flux-variance mode
+            self.flux_variance = False
+            if seed_frames is None or self._span is not None:
+                noise_frames = draw(
+                    self._sample_frame_indices(self.radial_frames, span=self._span)
+                )
+        if file is not None:
+            noise_frames = file
         if self._level_ref is None and seed:
             # the candidate pass already measured every drawn seed frame
             lv = sorted(
@@ -1193,13 +1329,14 @@ class Probixi:
                 else (self._frame_level(f) for f in seed)
             )
             self._level_ref = lv[len(lv) // 2]
-        self.fit_noise(seed)
+        self.fit_noise(noise_frames)
         shadow = self._infer_shadow_mask()
         if shadow is not None:
             # refit every background source with the shadow out of the masks
             self._apply_static_exclusion(~shadow)
             self.noise.reset()
-            self.fit_noise(seed)
+            self.fit_noise(noise_frames)
+        del noise_frames, file, draw
         result = calibrate_noise(self.noise, seed, warm=False, **opts)
         result.apply(self.noise, self.finder)
         self.calibration = result
@@ -1215,9 +1352,6 @@ class Probixi:
         if self.flux_variance:
             fit_photon_transfer(self.noise)
         if target_noise_peaks is not None:
-            topts = dict(threshold_opts or {})
-            topts.setdefault("flux_variance", self.flux_variance)
-            topts.setdefault("flux_var_floor", self.flux_var_floor)
             self.threshold_calibration = calibrate_threshold(
                 self.noise,
                 seed,
@@ -1225,13 +1359,18 @@ class Probixi:
                     None if target_noise_peaks == "auto" else float(target_noise_peaks)
                 ),
                 finder=self.finder,
-                **topts,
+                **(threshold_opts or {}),
             )
-        self._scale_ref = ScaleReference(self.noise)
+        self._scale_ref = (
+            RadialScale(self.noise)
+            if self.noise.per_frame
+            else ScaleReference(self.noise)
+        )
         if self.indexer is not None and self.noise.gain is not None:
             self.indexer._measured_gain = self.noise.gain
         if self.indexer is not None:
             self.indexer._bg_annulus_pixels = self.finder.background_annulus_pixels()
+        self._sync_integration_noise()
         if self.indexer is not None:
             self.indexer._measured_radii = self._learn_integration_radii(seed_indices)
         self._beamstop_qmin = self._infer_beamstop_qmin(seed)
@@ -1327,14 +1466,16 @@ class Probixi:
         start_index: int = 0,
         update_noise: bool = True,
         estimate_scale: bool = True,
+        recalibrate_every: Optional[int] = None,
     ) -> PeakStream:
         """Open a lazy stream of per-frame peak results.
 
         Parameters
         ----------
-        frames : iterable of torch.Tensor
+        frames : iterable of torch.Tensor or range
             ``(H, W)`` frames or ``(B, H, W)`` batches; the first builds the
-            noise model if needed.
+            noise model if needed. A range reads those frames of the run, file
+            by file under ``by_file``.
         start_index : int, default 0
             Absolute index of the first frame.
         update_noise : bool, default True
@@ -1342,14 +1483,30 @@ class Probixi:
         estimate_scale : bool, default True
             Estimate each frame's fluence scale for :meth:`index_stream`; False
             skips the regression, as peakfinding alone never reads it.
+        recalibrate_every : int, optional
+            As in :meth:`index_frame_stream`.
 
         Returns
         -------
         PeakStream
             Lazy stream of ``PeakResult``; tensors stay on the device.
         """
+        if isinstance(frames, range) or recalibrate_every is not None:
+            update_noise &= recalibrate_every is None and not self.by_file
+            return PeakStream(
+                result
+                for index, part in self._segments(
+                    frames, start_index, recalibrate_every
+                )
+                for result in self.peak_stream(
+                    part, index, update_noise, estimate_scale
+                )
+            )
 
         floor = self.blank_frame_floor
+        if self._noise is not None and self._noise.per_frame:
+            # the radial model is fitted, not updated: each frame gets its own profile
+            frames, update_noise = _single(frames), False
 
         def _tee() -> Iterator[Tensor]:
             offset = 0
@@ -1422,6 +1579,19 @@ class Probixi:
             enrich_alpha,
         ).flatten()
 
+    def _sync_integration_noise(self) -> None:
+        # the noise model's part in the variance of a disk sum
+        if self.indexer is None or self._noise is None or self._finder is None:
+            return
+        self.indexer.noise_terms = terms = NoiseTerms(self._finder.variance_scale())
+        if self._noise.per_frame:
+            mask, radial = self._noise.valid_mask.clone(), self._noise._radial
+            terms.rho = tuple(radial["rho"].items())
+            terms.read = radial["read"].view_as(mask)
+            terms.mask, terms.radii = mask, (LOCAL_INNER, LOCAL_OUTER)
+            count = annulus_count(mask, *terms.radii, terms.read.dtype)
+            terms.local = radial["weight"].view_as(mask) / count
+
     def index_frame_stream(
         self,
         frames: Iterable[Tensor],
@@ -1435,8 +1605,9 @@ class Probixi:
 
         Parameters
         ----------
-        frames : iterable of torch.Tensor
-            Frames in list order, the first at ``start_index``.
+        frames : iterable of torch.Tensor or range
+            Frames in list order, the first at ``start_index``, or the range of run
+            frames to read, file by file under ``by_file``.
         batch_size : int, default 8
             Frames per batched refinement pass.
         start_index : int, default 0
@@ -1465,6 +1636,7 @@ class Probixi:
                 "peak_stream)"
             )
         indexer = self.indexer
+        self._sync_integration_noise()  # the masks learned last included
         if recalibrate_every is not None:
             if recalibrate_every < 0:
                 raise ValueError("recalibrate_every must be nonnegative")
@@ -1473,40 +1645,20 @@ class Probixi:
         self._frame_scales.clear()
         stats = IndexStats()
 
-        # A recalibration boundary can fall inside a batch: schedules split batches
-        def _individual() -> Iterator[Tensor]:
-            for item in frames:
-                yield from item if item.ndim == 3 else (item,)
+        update_noise &= recalibrate_every is None and not self.by_file
 
         def _gen() -> Iterator[FrameIndexResult]:
-            source = iter(frames) if recalibrate_every is None else iter(_individual())
-            index = start_index
             pending_cells: Optional[list[CellParams]] = (
                 [] if self.cell_calibrate and self.cell_calibrate_rounds > 0 else None
             )
             rounds = 0
-            while True:
-                try:
-                    first = next(source)
-                except StopIteration:
-                    break
-                limit = None
-                if recalibrate_every:
-                    boundary = index // recalibrate_every * recalibrate_every
-                    if boundary != self._calibration_boundary:
-                        self._recalibrate(boundary)
-                    limit = boundary + recalibrate_every - index
-                segment = chain(
-                    (first,), islice(source, limit - 1) if limit else source
-                )
+            for index, segment in self._segments(
+                frames, start_index, recalibrate_every
+            ):
                 tc = self.threshold_calibration
                 base = indexer.index_frame_stream(
                     self.peak_stream(
-                        segment,
-                        start_index=index,
-                        update_noise=(
-                            update_noise if recalibrate_every is None else False
-                        ),
+                        segment, start_index=index, update_noise=update_noise
                     ),
                     batch_size=batch_size,
                     bright_threshold=(
@@ -1536,10 +1688,7 @@ class Probixi:
                             pending_cells = (
                                 [] if rounds < self.cell_calibrate_rounds else None
                             )
-                    index += 1
                     yield result
-                if limit is None:
-                    break
 
         return FrameIndexStream(_gen(), stats=stats)
 
@@ -1583,7 +1732,7 @@ class Probixi:
                 stacklevel=2,
             )
 
-    def _recalibrate(self, boundary: int) -> None:
+    def _recalibrate(self, boundary: int, span: tuple[int, int]) -> None:
         options = self._calibration_options.copy()
         reference = self._scale_ref
         self._noise = self._finder = None
@@ -1591,15 +1740,18 @@ class Probixi:
         self.threshold_calibration = None
         device = torch.device(self.device or "cpu")
         devices = [device.index or 0] if device.type == "cuda" else []
+        # a last segment shorter than the seed draw takes the frames it has
+        lo, hi = span[0], min(span[1], int(self.metadata.n_frames))
+        seed = None
+        if not self.by_file:
+            seed = _FrameSource(self, range(lo, min(lo + options["n_seed"], hi)))
+        self._span = (lo, hi)
         with torch.random.fork_rng(devices=devices):
             torch.manual_seed(boundary)
-            self.calibrate(
-                seed_frames=_FrameSource(
-                    self, range(boundary, boundary + options["n_seed"])
-                ),
-                **options,
-            )
-        self._scale_ref = reference
+            self.calibrate(seed_frames=seed, **options)
+        if not self.radial_noise:
+            # scales stay relative to the first background; a radial scale is absolute
+            self._scale_ref = reference
         self._calibration_boundary = boundary
 
     def scale_stream(
@@ -1685,6 +1837,11 @@ def _read_with(frames: Iterator[Tensor], engine: Optional[Engine]) -> Iterator[T
             close()
 
 
+def _single(frames: Iterable[Tensor]) -> Iterator[Tensor]:
+    # (H, W) frames of an iterable that may hold (B, H, W) stacks
+    return (f for item in frames for f in (item if item.ndim == 3 else (item,)))
+
+
 class _FrameSource:
     # Keeps first pass frames on the CUDA device while _FRAME_CACHE_RESERVE stays free
     def __init__(self, pipeline: Probixi, indices: Iterable[int]):
@@ -1696,6 +1853,28 @@ class _FrameSource:
 
     def __len__(self) -> int:
         return len(self._indices)
+
+    @classmethod
+    def of(cls, pipeline: Probixi, frames: Iterable[Tensor]) -> "_FrameSource":
+        # frames in hand, a source as it is
+        if isinstance(frames, cls):
+            return frames
+        kept = dict(enumerate(_single(frames)))
+        source = cls(pipeline, kept)
+        source._cache = kept
+        return source
+
+    def stack(self, positions: Iterable[int]) -> Tensor:
+        # the frames at these positions of the source, as (B, H, W)
+        return torch.stack(list(self.subset([self._indices[i] for i in positions])))
+
+    def fill(self) -> "_FrameSource":
+        # one ordered read into the device cache, up to the frames it can hold
+        if len(self._cache) < len(self._indices):
+            for _ in self:
+                if self._full:
+                    break
+        return self
 
     def __iter__(self) -> Iterator[Tensor]:
         missing = [i for i in self._indices if i not in self._cache]
@@ -1721,9 +1900,14 @@ class _FrameSource:
         return out
 
     def _keep(self, index: int, frame: Tensor) -> None:
-        if self._full or not isinstance(frame, Tensor) or frame.device.type != "cuda":
+        if not isinstance(frame, Tensor) or frame.device.type != "cuda":
+            self._full = True
+        if self._full:
             return
         free, total = torch.cuda.mem_get_info(frame.device)
+        # torch's own unused blocks, as those of the file before, are free as well
+        free += torch.cuda.memory_reserved(frame.device)
+        free -= torch.cuda.memory_allocated(frame.device)
         if free - frame.nbytes < max(_FRAME_CACHE_RESERVE * total, 4 << 30):
             self._full = True
             return
@@ -1747,7 +1931,7 @@ def camera_length_error(
 ) -> Optional[tuple[float, float, int]]:
     # clen error eps from radial residuals, per-crystal cell scale profiled out (Huber)
     g0 = indexer.geometry
-    bases = _panel_bases(g0, None, torch.float64)
+    bases = _panel_bases(g0, None, torch.float32)
     xs, us, ys, ids = [], [], [], []
     for c in crystals:
         sel = c.indexed_mask.cpu()
@@ -1755,9 +1939,9 @@ def camera_length_error(
             continue
         g = indexer._geometry_at(c.frame_index)
         L = float(g["clen"]) / float(g["pixel_size"])
-        S = c.hkl.cpu()[sel].double() @ c.A.cpu().double().T * float(g["wavelength"])
+        S = c.hkl.cpu()[sel].float() @ c.A.cpu().float().T * float(g["wavelength"])
         pred = S[:, :2] * (L / (S[:, 2:] + 1.0))
-        obs = _lab_xy_pixels(c.positions.cpu()[sel].double(), g, bases)
+        obs = _lab_xy_pixels(c.positions.cpu()[sel].float(), g, bases)
         rho = obs.norm(dim=-1).clamp_min(1e-9)
         dr = ((obs - pred) * obs).sum(-1) / rho
         keep = dr.abs() < _CLEN_MAX_RESIDUAL_PX

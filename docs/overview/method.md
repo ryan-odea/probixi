@@ -52,7 +52,7 @@ where $s_v$ is the variance scale of §2.2. Before calibration the `shrinkage` p
 
 ## 2. Calibration on the seed frames
 
-Calibration runs once on $F_s$ randomly drawn *seed frames* (`--seed-frames`, default 32) after they have warmed the model (`Probixi.calibrate`, `probixi.py`). Everything in this section is learned unless marked fixed.
+Calibration runs once on $F_s$ randomly drawn *seed frames* (`--seed-frames`, default 32) after they have warmed the model (`Probixi.calibrate`, `probixi.py`). They are drawn from the first files, as many as hold $F_s$ frames, or from the whole run with `--random-read`. Everything in this section is learned unless marked fixed.
 
 ### 2.1 Static shadows
 
@@ -296,7 +296,7 @@ The prior is a unit-variance Tikhonov term of width one third of the cell-match 
 
 ### 5.5 Several lattices per frame
 
-With `max_lattices` $> 1$ the peaks explained by an accepted lattice, $|\mathbf A\mathbf h_i - \mathbf q_i| < q_{\text{tol}}$ of §4.3 (`peel_radius`), are removed and the residue re-seeded while at least 6 remain. With `--enrich-gate` each lattice is gated on enrichment (§7.4) as it is found; one that fails is not kept but its peaks are still removed, and every pass counts toward `max_lattices`; a new $\mathbf A$ within 2 % (Frobenius) of an existing one in any setting, $\mathbf A_{\text{new}} \approx \mathbf A\mathbf T$ with $\mathbf T$ integral and unimodular (sign flips, axis swaps), is a duplicate and is skipped.
+With `max_lattices` $> 1$ the peaks explained by an accepted lattice, $|\mathbf A\mathbf h_i - \mathbf q_i| < q_{\text{tol}}$ of §4.3 (`peel_radius`), are removed and the residue re-seeded while at least 6 remain (`RefineConfig.min_indexed`). With `--enrich-gate` each lattice is gated on enrichment (§7.4) as it is found; one that fails is not kept but its peaks are still removed, and every pass counts toward `max_lattices`; a new $\mathbf A$ within 2 % (Frobenius) of an existing one in any setting, $\mathbf A_{\text{new}} \approx \mathbf A\mathbf T$ with $\mathbf T$ integral and unimodular (sign flips, axis swaps), is a duplicate and is skipped.
 
 ### 5.6 Camera-length refinement
 

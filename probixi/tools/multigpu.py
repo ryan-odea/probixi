@@ -28,7 +28,14 @@ _CHUNK_MARKER = "----- Begin chunk -----"
 _SERIAL_PREFIX = "Image serial number:"
 _STREAM_VERSION_PREFIX = "CrystFEL stream format"
 _INT_RADIUS = "--int-radius="
-_DB_DATA_TABLES = ("frames", "crystals", "reflections", "peaks", "calibration")
+_DB_DATA_TABLES = (
+    "frames",
+    "crystals",
+    "reflections",
+    "peaks",
+    "null_boxes",
+    "calibration",
+)
 _DB_META_TABLES = ("geometry", "panels", "cell", "integration")
 
 __all__ = [
@@ -173,6 +180,7 @@ def merge_streams(part_paths: Sequence[PathLike], output_path: PathLike) -> int:
 def merge_dbs(
     part_paths: Sequence[PathLike],
     output_path: PathLike,
+    random_seed: int = 1988,
 ) -> int:
     # union of the parts; metadata from the first readable one; returns frames indexed
     import duckdb
@@ -205,8 +213,8 @@ def merge_dbs(
                     conn.execute(f"INSERT INTO {tbl} SELECT * FROM {alias}.{tbl}")
             finally:
                 conn.execute(f"DETACH {alias}")
-        _db.calibrate_model_variance(conn)
-        calibrate_error_model(conn)
+        _db.calibrate_model_variance(conn, seed=random_seed)
+        calibrate_error_model(conn, seed=random_seed)
         conn.execute(_db._INDEXES)
         row = conn.execute("SELECT COUNT(*) FROM frames WHERE indexed").fetchone()
         n_indexed = row[0] if row else 0
@@ -246,6 +254,8 @@ class BlockConfig:
     random_seed: int = 1988
     target_noise_peaks: Union[float, str, None] = 5.0
     noise_mode: str = "online"
+    radial_noise: bool = False
+    by_file: bool = False
     warmup_frames: int = 16
     noise_decay: float = 1.0
     flux_variance: Optional[bool] = None
@@ -291,6 +301,8 @@ def _warm_noise(p, lo: int, cfg) -> int:
     if (
         lo <= cfg.start
         or cfg.noise_mode != "online"
+        or cfg.radial_noise
+        or cfg.by_file
         or cfg.recalibrate_every is not None
     ):
         return 0
@@ -362,11 +374,14 @@ def _calibrated(dev: torch.device, cfg: BlockConfig) -> Probixi:
         cell_file=cfg.cell_file,
         mask_file=cfg.mask_file,
         noise_mode=cfg.noise_mode,  # type: ignore[arg-type]
+        radial_noise=cfg.radial_noise,
+        by_file=cfg.by_file,
         warmup_frames=cfg.warmup_frames,
         noise_decay=cfg.noise_decay,
         flux_variance=cfg.flux_variance,
         flux_var_floor=cfg.flux_var_floor,
         frame_screen_frac=cfg.frame_screen_frac,
+        fit_batch=cfg.batch_size,
         device=dev,
         random_seed=cfg.random_seed,
         seed=cfg.seed,
@@ -427,7 +442,7 @@ def run_block(
             yield frame
 
     stream = p.index_frame_stream(
-        timed(p.frames(start=lo, stop=hi)),
+        range(lo, hi) if cfg.by_file else timed(p.frames(start=lo, stop=hi)),
         batch_size=cfg.batch_size,
         start_index=lo,
         recalibrate_every=cfg.recalibrate_every,
@@ -645,7 +660,7 @@ def _startup(times: dict, frames: int) -> dict:
         ("calibration load", "start", "loaded"),
         ("noise warm-up", "loaded", "warmed"),
         ("first frame", "warmed" if "warmed" in times else "loaded", "frame"),
-        ("first result", "frame", "result"),
+        ("first result", "frame" if "frame" in times else "loaded", "result"),
     )
     out = {k: times[b] - times[a] for k, a, b in steps if a in times and b in times}
     end = time.time()
@@ -708,6 +723,8 @@ def run_data_parallel(
     random_seed: int = 1988,
     target_noise_peaks: Union[float, str, None] = 5.0,
     noise_mode: str = "online",
+    radial_noise: bool = False,
+    by_file: bool = False,
     warmup_frames: int = 16,
     noise_decay: float = 1.0,
     flux_variance: Optional[bool] = None,
@@ -824,6 +841,8 @@ def run_data_parallel(
         calibration_seed=torch.initial_seed(),
         target_noise_peaks=target_noise_peaks,
         noise_mode=noise_mode,
+        radial_noise=radial_noise,
+        by_file=by_file,
         warmup_frames=warmup_frames,
         noise_decay=noise_decay,
         flux_variance=flux_variance,
@@ -925,8 +944,10 @@ def run_data_parallel(
                 pass
         raise
 
-    merge = merge_dbs if cfg.db else merge_streams
-    merge(part_paths, output)
+    if cfg.db:
+        merge_dbs(part_paths, output, cfg.random_seed)
+    else:
+        merge_streams(part_paths, output)
 
     totals = {"frames": 0, "hits": 0, "indexed": 0, "crystals": 0}
     for part in part_paths:
@@ -965,8 +986,8 @@ def run_block_from_env(cfg: BlockConfig, output: PathLike) -> dict:
 
     Reads ``RANK``, ``WORLD_SIZE``, and ``LOCAL_RANK`` (torchrun), or
     ``SLURM_PROCID``, ``SLURM_NTASKS``, and ``SLURM_LOCALID`` (srun). Each rank
-    uses ``cuda:LOCAL_RANK``, or the CPU without CUDA, and writes
-    ``<output>.rank<N>``.
+    uses the GPU of its local rank, or the only one it sees, or the CPU without
+    CUDA, and writes ``<output>.rank<N>``.
 
     Parameters
     ----------
@@ -995,11 +1016,10 @@ def run_block_from_env(cfg: BlockConfig, output: PathLike) -> dict:
     rank = _env_int("RANK", "SLURM_PROCID", default=0) or 0
     world = _env_int("WORLD_SIZE", "SLURM_NTASKS", default=1) or 1
     local = _env_int("LOCAL_RANK", "SLURM_LOCALID", default=rank) or 0
-    device = (
-        torch.device(f"cuda:{local}")
-        if torch.cuda.is_available()
-        else torch.device("cpu")
-    )
+    device = torch.device("cpu")
+    if torch.cuda.is_available():
+        # srun --gpus-per-task shows each rank its own GPU only, as cuda:0
+        device = torch.device("cuda", local % torch.cuda.device_count())
     times = None
     run = _run_id()
     if world > 1 and run is not None and cfg.calibration_file is None:

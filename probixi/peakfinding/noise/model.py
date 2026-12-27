@@ -302,6 +302,19 @@ class NoiseModel(nn.Module):
             and p.M2_.is_contiguous()
         )
 
+    # True for a model that predicts each frame's own background (FrameRadialNoise)
+    per_frame = False
+    # per-pixel value a fitted file's missing and flagged pixels take
+    frame_fill: Optional[Tensor] = None
+
+    def mf_scale(self, kernel: Tensor) -> float:
+        # sd of a unit-variance background's response to a normalised filter
+        return 1.0
+
+    def usable(self, x: Tensor) -> Tensor:
+        # pixels of x (..., H, W) that are finite and pass the geometry's flags
+        return torch.isfinite(x) & value_ok(x, self.value_regions)
+
     @torch.no_grad()
     def clean(self, frame: Tensor) -> tuple[Tensor, Optional[Tensor]]:
         if not self.value_regions:

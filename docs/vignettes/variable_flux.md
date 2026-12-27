@@ -12,7 +12,9 @@ probixi \
   -o b2ar.stream
 ```
 
-The command is the same as for a synchrotron run. Calibration detects that the background level changes from shot to shot, switches the flux model on, and reports `flux_variance=on` with the measured ratio, here `(background fluctuation 7.94)`.
+The command is the same as for a synchrotron run. By default every frame gets a background level and variance of its own ([a background per file and per frame](../overview/peakfinding.md#file-by-file-a-background-per-file-and-per-frame)), so a bright or a dim shot needs no option. Calibration then reports `flux_variance=off`, because the flux model below is not needed.
+
+The rest of this page is about `--no-radial-noise`, which keeps one running variance per pixel. Calibration then detects that the background level changes from shot to shot, switches the flux model on, and reports `flux_variance=on` with the measured ratio, here `(background fluctuation 7.94)`.
 
 ![image](../assets/br_fel.gif)
 
@@ -20,9 +22,9 @@ The animation shows the noise model for bacteriorhodopsin at an FEL.
 
 ## Photon-transfer variance
 
-By default `probixi` whitens each frame against one running variance, measured at the run's typical fluence. Photon noise grows with signal, so this variance understates the noise on a bright shot and overstates it on a dim one, where real spots are then suppressed.
+With `--no-radial-noise`, `probixi` whitens each frame against one running variance, measured at the run's typical fluence. Photon noise grows with signal, so this variance understates the noise on a bright shot and overstates it on a dim one, where real spots are then suppressed.
 
-With `--flux-variance`, calibration fits a photon-transfer curve across the seed frames,
+With the flux model, calibration fits a photon-transfer curve across the seed frames,
 
 $$\sigma^2 = \sigma^2_{\text{read}} + g\,\mu ,$$
 

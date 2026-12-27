@@ -379,11 +379,54 @@ def test_shards_share_the_calibration_of_rank_0_and_warm_on_it(tmp_path, monkeyp
     assert shared.is_file()
 
     whole = tmp_path / "whole.duckdb"
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"  # as the ranks
     run_block(
-        0, 1, "cpu", dataclasses.replace(cfg, calibration_file=str(shared)), whole
+        0, 1, device, dataclasses.replace(cfg, calibration_file=str(shared)), whole
     )
     assert _frames(tmp_path / "o.duckdb.rank0") == _frames(whole)[:4]
     assert _frames(tmp_path / "o.duckdb.rank1") == _frames(whole)[4:]
+
+
+def test_blocks_of_a_run_read_file_by_file_match_one_run(tmp_path, monkeypatch):
+    # a block that starts inside a file still takes the fit of the whole file
+    lst_path, geom_path = _synthetic_noise_run(tmp_path)
+    cfg = BlockConfig(
+        list_file=str(lst_path),
+        geometry_file=str(geom_path),
+        cell_file=str(CELL_FIXTURE),
+        start=0,
+        stop=8,
+        seed_frames=4,
+        threads=2,
+        quiet=True,
+        db=True,
+        by_file=True,
+        radial_noise=True,
+    )
+    parts = [tmp_path / f"{k}.duckdb" for k in ("whole", "a", "b")]
+    for part, block in zip(parts, ((0, 1), (0, 2), (1, 2))):
+        run_block(*block, "cpu", cfg, part)
+    whole, a, b = map(_frames, parts)
+    assert len(whole) == 8 and a + b == whole
+
+
+def test_a_rank_takes_the_only_gpu_it_sees(tmp_path, monkeypatch):
+    # srun --gpus-per-task=1 shows every rank one GPU, named cuda:0
+    from probixi.tools import multigpu
+
+    seen = []
+    monkeypatch.setattr(multigpu, "run_block", lambda r, w, d, *a: seen.append(str(d)))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    for name in ("SLURM_JOB_ID", "TORCHELASTIC_RUN_ID"):
+        monkeypatch.delenv(name, raising=False)
+    for count in (1, 4):
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: count)
+        for rank in range(4):
+            monkeypatch.setenv("RANK", str(rank))
+            monkeypatch.setenv("LOCAL_RANK", str(rank))
+            multigpu.run_block_from_env(BlockConfig("l", "g", "c", 0, 8), tmp_path)
+    assert seen == ["cuda:0"] * 4 + [f"cuda:{i}" for i in range(4)]
 
 
 def test_every_rank_feeds_one_re_centring_and_takes_its_cell(tmp_path, monkeypatch):

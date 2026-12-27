@@ -112,6 +112,7 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
         "int_radius",
     ):
         kw.pop(name)
+    kw["by_file"] = not kw.pop("random_read")
     if kw["cell_file"] is None:
         raise click.UsageError("a unit cell (-p/--cell) is required for multi-GPU")
     if kw["output"] is None:
@@ -201,7 +202,7 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     type=int,
     default=8,
     show_default=True,
-    help="Frames per batched refinement pass.",
+    help="Frames per batched refinement pass and per GPU call of the background fit.",
 )
 @click.option(
     "--max-lattices",
@@ -260,14 +261,15 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     default="online",
     show_default=True,
     help="online keeps updating the background after calibration; per_frame "
-    "rebuilds it for each frame.",
+    "rebuilds it for each frame. Only with --no-radial-noise.",
 )
 @click.option(
     "--warmup-frames",
     type=int,
     default=16,
     show_default=True,
-    help="Frames seen before zero-variance pixels are masked as dead.",
+    help="Frames seen before zero-variance pixels are masked as dead. "
+    "Only with --no-radial-noise.",
 )
 @click.option(
     "--noise-decay",
@@ -275,21 +277,23 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     default=1.0,
     show_default=True,
     help="Per-frame weight of the running background; 1 averages the run, "
-    "d < 1 remembers about 1/d frames.",
+    "d < 1 remembers about 1/d frames. Only with --no-radial-noise.",
 )
 @click.option(
     "--seed-frames",
     type=int,
     default=32,
     show_default=True,
-    help="Frames drawn at random to calibrate the noise model and threshold.",
+    help="Frames drawn at random to calibrate the noise model and threshold: from the "
+    "first files, as many as hold them, or from the whole run with --random-read.",
 )
 @click.option(
     "--random-seed",
     type=int,
     default=1988,
     show_default=True,
-    help="Seed for the draw of calibration and aperture-training frames.",
+    help="Seed for the draw of calibration and aperture-training frames, and of the "
+    "reflections that check a database's error model.",
 )
 @click.option(
     "--target-noise-peaks",
@@ -303,7 +307,7 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     default=None,
     help="Whiten each pixel against the variance predicted at its frame's own "
     "level. Default: decided at calibration, on when the background changes "
-    "between shots beyond photon noise.",
+    "between shots beyond photon noise. Only with --no-radial-noise.",
 )
 @click.option(
     "--flux-var-floor",
@@ -311,7 +315,7 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     default=0.15,
     show_default=True,
     help="Lower bound on the flux-scaled variance, as a fraction of the running "
-    "variance.",
+    "variance. Only with --no-radial-noise.",
 )
 @click.option(
     "--panel",
@@ -357,7 +361,8 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
 @click.option(
     "--force-all",
     is_flag=True,
-    help="Disable the blank-shot screen so every frame trains the background.",
+    help="Let blank shots train the background too, in the fit of each file and in "
+    "the running statistics.",
 )
 @click.option(
     "--no-refine-cell",
@@ -399,8 +404,8 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     default=True,
     show_default=True,
     help="Re-centre the target cell on the median refined cell of the "
-    "calibration lattices, then twice more during the run, and re-fit the "
-    "camera length.",
+    "calibration lattices, then twice more during a run with --random-read, and "
+    "re-fit the camera length.",
 )
 @click.option(
     "--accelerated-calibration/--reference-calibration",
@@ -414,7 +419,25 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     type=int,
     default=200,
     show_default=True,
-    help="Accepted lattices pooled before each re-centring during the run.",
+    help="Accepted lattices pooled before each re-centring during a run with "
+    "--random-read.",
+)
+@click.option(
+    "--random-read",
+    is_flag=True,
+    default=False,
+    help="Calibrate on frames drawn at random from the whole run and follow the "
+    "background along it. By default the run constants come from the first files "
+    "(of each --recalibrate-every block), as many as hold the --seed-frames, and the background is fitted to each "
+    "file on its own frames, which reads every file once.",
+)
+@click.option(
+    "--radial-noise/--no-radial-noise",
+    default=True,
+    show_default=True,
+    help="Model each frame's background as its own radial profile over a "
+    "per-pixel response, read variance and neighbour correlations. Off uses the "
+    "per-pixel mean and variance, frozen over a file or running with --random-read.",
 )
 def main(
     list_file: str,
@@ -456,6 +479,8 @@ def main(
     cell_calibrate: bool,
     cell_calibrate_after: int,
     accelerated_calibration: bool,
+    random_read: bool,
+    radial_noise: bool,
 ) -> None:
     """Find peaks, index, and integrate every frame of a CrystFEL list file.
 
@@ -539,6 +564,9 @@ def main(
         cell_calibrate_after=cell_calibrate_after,
         accelerated_calibration=accelerated_calibration,
         frame_screen_frac=0.0 if force_all else Probixi.frame_screen_frac,
+        fit_batch=max(1, batch_size),
+        by_file=not random_read,
+        radial_noise=radial_noise,
     )
 
     meta = probixi.metadata
@@ -580,6 +608,14 @@ def main(
             if tc.n_quiet_frames == 0:  # no signal-free seed frame: mirrored tail
                 msg += " (noise from the mirrored tail)"
         msg += f" flux_variance={'on' if probixi.flux_variance else 'off'}"
+        fit = probixi.noise_fit
+        if fit is not None and fit.radial is not None:
+            r = fit.radial
+            msg += (
+                f" radial=on ({fit.n_frames} frames, {len(fit.blank)} blank, "
+                f"gain={r.gain:.3g} read_var={r.read_var_median:.3g} "
+                f"dark={len(fit.dark)} hot={r.n_hot} kappa_rho={r.sharing_factor:.2f})"
+            )
         if probixi.background_fluctuation is not None:
             msg += f" (background fluctuation {probixi.background_fluctuation:.2f})"
         bmr = probixi.beamstop_min_res
@@ -646,11 +682,12 @@ def main(
         if output is None:
             return
 
-    frames = probixi.frames(start=start, stop=stop)
+    last = meta.n_frames if stop is None else min(stop, meta.n_frames)
+    frames = range(start or 0, last)
 
     if peaks_only:
         peaks = probixi.peak_stream(
-            frames, start_index=start or 0, estimate_scale=False
+            frames, estimate_scale=False, recalibrate_every=recalibrate_every
         )
         if is_duckdb_path(output):
             off_ctx = DuckDBOffloader(
@@ -685,7 +722,6 @@ def main(
     stream = probixi.index_frame_stream(
         frames,
         batch_size=batch_size,
-        start_index=start or 0,
         recalibrate_every=recalibrate_every,
         enrich_alpha=enrich_alpha if enrich_gate else None,
     )
@@ -701,6 +737,7 @@ def main(
     )
     if is_duckdb_path(output):
         offloader = DuckDBOffloader
+        offload_kwargs["random_seed"] = random_seed
         offload_kwargs["calibration"] = lambda: probixi.calibration_summary
         offload_kwargs["frame_range"] = (
             start or 0,

@@ -21,6 +21,8 @@ from .blobs import (
 )
 from .neighborhood import (
     LOCAL_BG_CLIP_K,
+    LOCAL_INNER,
+    LOCAL_OUTER,
     annulus_count,
     gaussian_kernel_2d,
     local_mean_var,
@@ -266,8 +268,8 @@ class PeakFinder:
         eccentricity_max: float = 5.0,
         peakedness_min: float = 1.2,
         combination: Literal["pixel", "shrinkage", "calibrated"] = "shrinkage",
-        local_inner_radius: int = 4,
-        local_outer_radius: int = 9,
+        local_inner_radius: int = LOCAL_INNER,
+        local_outer_radius: int = LOCAL_OUTER,
         flux_variance: bool = False,
         flux_var_floor: float = 0.15,
         max_peaks: Optional[int] = None,
@@ -357,8 +359,10 @@ class PeakFinder:
         if self._den_key != mkey or self._smooth_den is None:
             self._smooth_den = mask_denominator(cache["mask"], self._kernel)
             if self.matched_filter:
+                # correlated neighbours widen the background's filter response
                 self._mf_bank_den = [
                     matched_filter_denominator(cache["mask"], k)
+                    * self.noise.mf_scale(k) ** 2
                     for k in self._mf_kernels
                 ]
             self._annulus_count = annulus_count(
@@ -377,6 +381,8 @@ class PeakFinder:
         # Per-frame (mean, var) after the local-annulus and flux corrections
         mean0 = pred["mean"]
         var0 = pred["var"].clamp_min(1e-12)
+        if self.noise.per_frame:  # the model holds its own local term
+            return mean0, var0
         gain = self.noise.gain
         read_var = self.noise.read_var
         flux = self.flux_variance and gain is not None
@@ -396,6 +402,10 @@ class PeakFinder:
             base = torch.maximum(base, floor).clamp_min(1e-12)
             return mean_eff, torch.maximum(base, local_var)
         return mean_eff, torch.maximum(var0, local_var)
+
+    def variance_scale(self) -> float:
+        # the score's variance over the noise model's
+        return self.noise.var_scale**2 if self.combination == "calibrated" else 1.0
 
     @torch.no_grad()
     def _mf_scale_max(self, z: Tensor, mask: Tensor) -> Tensor:

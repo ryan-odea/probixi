@@ -8,6 +8,8 @@ from torch import Tensor
 
 # Upper clip, in sigma, on residuals entering the local-background annulus
 LOCAL_BG_CLIP_K = 5.0
+# Local background annulus in pixels: inner < |offset|_inf <= outer
+LOCAL_INNER, LOCAL_OUTER = 4, 9
 
 
 def gaussian_kernel_2d(

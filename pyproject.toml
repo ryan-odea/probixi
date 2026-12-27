@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "probixi"
-version = "0.10.4"
+version = "0.12.0"
 description = "Self-Calibrating Probabilistic Peak Finding for Serial X-Ray Crystallographic Data"
 readme = "README.md"
 license = { text = "MIT" }
@@ -38,7 +38,9 @@ dependencies = [
     "h5py",
     "hdf5plugin",
     "numpy",
-    "torch",
+    # 2.16.0 fails to compile basic operations on the Mac GPU (MPS)
+    "torch; sys_platform != 'darwin'",
+    "torch!=2.16.0; sys_platform == 'darwin'",
     "matplotlib",
     "pillow",
     "duckdb",

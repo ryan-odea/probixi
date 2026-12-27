@@ -275,31 +275,25 @@ class FusedScorer:
             return (triton.cdiv(h * w, meta["B"]),)
 
         opts = {"enable_fp_fusion": False}
-        prepare[grid](
-            frame,
-            pred["mean"],
-            pred["var"],
-            pred["mask"],
-            rm,
-            rm2,
-            h * w,
-            B=256,
-            **opts,
-        )
-        background_vertical[grid](
-            rm,
-            rm2,
-            so,
-            si,
-            s2o,
-            s2i,
-            h,
-            w,
-            f.local_inner_radius,
-            f.local_outer_radius,
-            B=128,
-            **opts,
-        )
+        inner, outer = f.local_inner_radius, f.local_outer_radius
+        if f.noise.per_frame:  # the model holds its own local term
+            inner = outer = 0
+            so = si = s2o = s2i = rm.zero_()
+        else:
+            prepare[grid](
+                frame,
+                pred["mean"],
+                pred["var"],
+                pred["mask"],
+                rm,
+                rm2,
+                h * w,
+                B=256,
+                **opts,
+            )
+            background_vertical[grid](
+                rm, rm2, so, si, s2o, s2i, h, w, inner, outer, B=128, **opts
+            )
         flux = f.flux_variance and f.noise.gain is not None
         background_score[grid](
             frame,
@@ -320,8 +314,8 @@ class FusedScorer:
             zm,
             h,
             w,
-            f.local_inner_radius,
-            f.local_outer_radius,
+            inner,
+            outer,
             flux,
             f.noise.gain or 0.0,
             f.noise.read_var or 0.0,
