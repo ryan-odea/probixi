@@ -439,10 +439,12 @@ class Ambigator:
                     "ORDER BY crystal_id"
                 ).fetchall()
             ]
+            # numbered by a join: DuckDB 1.5 can hang in a window function
             columns = conn.execute(
-                "SELECT dense_rank() OVER (ORDER BY crystal_id) - 1 AS ci, "
-                "h, k, l, intensity, resolution_nm_inv "
-                f"FROM reflections WHERE {where}"
+                "SELECT ci, h, k, l, intensity, resolution_nm_inv FROM reflections "
+                "JOIN (SELECT unnest($ids) AS crystal_id, unnest(range(len($ids))) "
+                f"AS ci) USING (crystal_id) WHERE {where}",
+                {"ids": ids},
             ).fetchnumpy()
         finally:
             conn.close()
