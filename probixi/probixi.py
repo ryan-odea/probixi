@@ -111,7 +111,7 @@ _CITATION = r"""
   author    = {Ryan O'Dea and Michal Kepa and Tobias Weinert},
   booktitle = {AI for Accelerated Materials Design - NeurIPS 2026},
   year      = {2026},
-  version   = {0.10.4},
+  version   = {0.12.0},
   url       = {https://openreview.net/forum?id=5UuCD5Qy54}
 }
 """
