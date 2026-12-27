@@ -184,6 +184,22 @@ def test_fit_file_measures_the_read_variance_on_the_dark_frames():
     assert float((var[:, m].double() / p["read"][m].double()).min()) >= 0.999
 
 
+def test_fit_file_takes_every_frame_without_a_blank_level():
+    from probixi.peakfinding.noise.file_fit import fit_file
+
+    g = torch.Generator().manual_seed(14)
+    data, _ = _file(g, _read(g))
+    seen = []
+    noise = _noise()
+    real, noise.fit_radial = noise.fit_radial, lambda f, use, *a: seen.append(
+        (len(use), *a[-2:])
+    )
+    fit = fit_file(noise, _Source(data), n_fit=50, blank=0.0, batch=4)
+    assert fit.blank == fit.dark == [] and seen == [(len(data), 50, 4)]
+    noise.fit_radial = real
+    assert fit_file(noise, _Source(data), n_fit=50, batch=4).blank
+
+
 def test_fit_file_without_dark_frames_keeps_the_pixel_intercepts():
     from probixi.peakfinding.noise.file_fit import fit_file
     from probixi.peakfinding.noise.radial_frame import FrameRadialNoise

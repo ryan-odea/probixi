@@ -10,7 +10,13 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from ...kernels import select
-from ..peaks.neighborhood import _box_sum, annulus_count, local_mean_var
+from ..peaks.neighborhood import (
+    LOCAL_INNER,
+    LOCAL_OUTER,
+    _box_sum,
+    annulus_count,
+    local_mean_var,
+)
 from .calibrate import binned_line
 from .model import NoiseModel
 from .scale import FrameScale
@@ -25,11 +31,9 @@ MIN_RING_PIXELS = 20
 BRAGG_K, BRAGG_NEIGHBOUR_K = 3.0, 1.0
 # Hot pixel: above HOT_K without coherent neighbours in HOT_COUNT frames or more of a file
 HOT_K, HOT_COUNT = 6.0, 3
-# Local evidence: residual mean over inner < |offset|_inf <= outer, as the finder
-LOCAL_INNER, LOCAL_OUTER = 4, 9
 # Fisher steps per ring fit (file fit, per frame), passes over a file
 RING_STEPS, FRAME_STEPS, FIT_STEPS = 2, 1, 2
-# Frames, spread over the file and blanks left out, that the file fit uses
+# Frames, spread over the file and blanks left out, that the file fit uses by default
 FIT_FRAMES = 400
 # One-sided Huber weight on the deviance residual, so Bragg values weigh themselves out
 HUBER_K = 4.0
@@ -168,12 +172,13 @@ class FrameRadialNoise(NoiseModel):
         centre: Tensor,
         spread: Tensor,
         dark: Optional[Tensor] = None,
+        n_fit: int = FIT_FRAMES,
         batch: int = 16,
     ) -> RadialFit:
         # s, G and r over the frames `use`; the last pass adds hot pixels, local weight, rho
-        if len(use) > FIT_FRAMES:
-            step = (len(use) - 1) / (FIT_FRAMES - 1)
-            use = [use[i] for i in sorted({round(i * step) for i in range(FIT_FRAMES)})]
+        if len(use) > n_fit:
+            step = (len(use) - 1) / max(n_fit - 1, 1)
+            use = [use[i] for i in sorted({round(i * step) for i in range(n_fit)})]
         valid = self.valid_mask.flatten()
         bins = self.rotational.bin_idx.flatten().long()
         n_bins = int(bins.max()) + 1

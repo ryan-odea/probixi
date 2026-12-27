@@ -509,7 +509,6 @@ def test_flag_overlaps_ignores_crystals_without_circular_integration(
     "kwargs, match",
     [
         (dict(max_lattices=0), "max_lattices"),
-        (dict(max_index_peaks=5), "max_index_peaks"),
         (dict(rank_sigma=0.0), "rank_sigma"),
         (dict(peel_radius=float("nan")), "peel_radius"),
     ],
@@ -517,6 +516,13 @@ def test_flag_overlaps_ignores_crystals_without_circular_integration(
 def test_seed_config_rejects_invalid_multi_lattice_settings(kwargs, match):
     with pytest.raises(ValueError, match=match):
         SeedConfig(**kwargs)
+
+
+def test_max_index_peaks_must_leave_enough_to_index(geometry_dict, cell):
+    with pytest.raises(ValueError, match="max_index_peaks"):
+        Indexer(geometry_dict, cell, seed=SeedConfig(max_index_peaks=5))
+    refine = RefineConfig(min_indexed=5)
+    Indexer(geometry_dict, cell, seed=SeedConfig(max_index_peaks=5), refine=refine)
 
 
 def test_valid_multi_lattice_configs_are_accepted():

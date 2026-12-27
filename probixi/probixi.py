@@ -64,12 +64,10 @@ from .peakfinding.noise.file_fit import FileFit, fit_file
 from .peakfinding.noise.model import flag_regions, value_ok
 from .peakfinding.noise.radial_frame import (
     FIT_FRAMES,
-    LOCAL_INNER,
-    LOCAL_OUTER,
     FrameRadialNoise,
     RadialScale,
 )
-from .peakfinding.peaks.neighborhood import annulus_count
+from .peakfinding.peaks.neighborhood import LOCAL_INNER, LOCAL_OUTER, annulus_count
 
 PathLike = Union[str, Path]
 
@@ -243,13 +241,16 @@ class Probixi:
         stream then stops updating the running model (docs/overview/peakfinding.md).
     by_file : bool, default False
         Fit the background to each file on its own frames and freeze it over that
-        file. The run constants are calibrated on the first file, or with
-        ``recalibrate_every`` on the first file of each block, instead of frames
-        drawn from the whole run (docs/overview/peakfinding.md, "File by file").
+        file. The run constants are calibrated on the first files, as many as hold
+        the seed frames, or with ``recalibrate_every`` on the first of each block,
+        instead of frames drawn from the whole run (docs/overview/peakfinding.md,
+        "File by file").
     radial_frames : int, default 400
-        Frames drawn at random from the run (or the recalibration segment) to fit
-        the radial model's per-pixel constants; blanks among them give the read
-        variance.
+        Most frames that fit the radial model's per-pixel constants: spread over
+        each file under ``by_file``, else drawn at random from the run (or the
+        recalibration segment). Blanks among them give the read variance.
+    fit_batch : int, default 16
+        Frames per GPU call of that fit.
     warmup_frames : int, default 16
         Frames seen before zero-variance pixels are masked as dead.
     noise_decay : float, default 1.0
@@ -276,8 +277,8 @@ class Probixi:
         sample's median; 0 disables.
     frame_screen_frac : float, default 0.1
         Withhold frames whose mean level is below this fraction of the run's
-        from the running background and list them in ``screened_frames``;
-        0 disables (``--force-all``).
+        from the background and list them in ``screened_frames``; 0 disables
+        (``--force-all``).
     flux_variance : bool or None, default None
         Whiten each pixel against the variance a fitted photon-transfer curve
         predicts at the frame's own level. None decides at calibration: on when
@@ -332,6 +333,7 @@ class Probixi:
     radial_noise: bool = False
     by_file: bool = False
     radial_frames: int = FIT_FRAMES
+    fit_batch: int = 16
     warmup_frames: int = 16
     noise_decay: float = 1.0
     finder_kappa: float = 10.0
@@ -661,9 +663,15 @@ class Probixi:
     def _open_file(self, span: tuple[int, int]) -> "_FrameSource":
         # the frames of one file, the background fitted to them
         source = _FrameSource(self, range(*span))
-        self.noise_fit = fit_file(self.noise, source.fill(), views=False)
+        self._fit_file(source.fill(), views=False)
         self._sync_integration_noise()
         return source
+
+    def _fit_file(self, source: "_FrameSource", views: bool = True) -> None:
+        n_fit, blank = self.radial_frames, self.frame_screen_frac
+        self.noise_fit = fit_file(
+            self.noise, source, views, n_fit, blank, self.fit_batch
+        )
 
     def _segments(
         self, frames, start_index: int, every: Optional[int]
@@ -694,9 +702,9 @@ class Probixi:
         for lo, hi in mine:
             boundary = lo // every * every if every else 0
             if every and boundary != self._calibration_boundary:
-                # on the block's first file, so every worker calibrates alike
+                # from the block's first file on, so every worker calibrates alike
                 first = next(s for s in spans if s[0] >= boundary)
-                self._recalibrate(boundary, first)
+                self._recalibrate(boundary, (first[0], boundary + every))
             part = range(max(lo, frames.start), min(hi, frames.stop))
             source = self._open_file((lo, hi)).subset(part)
             yield part.start, source
@@ -1130,7 +1138,7 @@ class Probixi:
         if self.radial_noise or self.by_file:
             source = _FrameSource.of(self, frames).fill()
             self._ensure_built(source.stack([0])[0])
-            self.noise_fit = fit_file(self.noise, source)
+            self._fit_file(source)
             return self
         for item in frames:
             self._ensure_built(item)
@@ -1244,7 +1252,7 @@ class Probixi:
                     n_seed, seed_frames, target_noise_peaks, threshold_opts, **opts
                 )
         finally:
-            self._read_engine = None
+            self._read_engine = self._span = None
 
     def _calibrate(
         self,
@@ -1259,7 +1267,10 @@ class Probixi:
         seed: Union[Sized, Iterable[Tensor]]
         file = None
         if self.by_file:
-            self._span = self._span or self._file_spans()[0]
+            # files from the first on until they hold the seed frames asked for
+            lo, stop = self._span or (0, int(self.metadata.n_frames))
+            ends = [hi for at, hi in self._file_spans() if lo <= at < stop]
+            self._span = lo, next((hi for hi in ends if hi - lo >= n_seed), ends[-1])
             file = _FrameSource(self, range(*self._span)).fill()
         draw = file.subset if file is not None else partial(_FrameSource, self)
         if seed_frames is not None:
@@ -1290,8 +1301,8 @@ class Probixi:
         self.n_seed_frames = len(seed)
         if seed_frames is None and len(seed) < n_seed:
             warnings.warn(
-                f"calibrating on all {len(seed)} frames of the run, fewer than the "
-                f"{n_seed} seed frames asked for",
+                f"calibrating on {len(seed)} usable frames, fewer than the {n_seed} "
+                "seed frames asked for",
                 stacklevel=2,
             )
         self._calibration_options = dict(
@@ -1735,12 +1746,9 @@ class Probixi:
         if not self.by_file:
             seed = _FrameSource(self, range(lo, min(lo + options["n_seed"], hi)))
         self._span = (lo, hi)
-        try:
-            with torch.random.fork_rng(devices=devices):
-                torch.manual_seed(boundary)
-                self.calibrate(seed_frames=seed, **options)
-        finally:
-            self._span = None
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(boundary)
+            self.calibrate(seed_frames=seed, **options)
         if not self.radial_noise:
             # scales stay relative to the first background; a radial scale is absolute
             self._scale_ref = reference

@@ -171,6 +171,7 @@ def calibrate_error_model(
     alpha: Optional[float] = MODEL_VAR_ALPHA,
     offset: float = REF_OFFSET,
     tolerance: float = TOLERANCE,
+    seed: int = MODEL_VAR_SEED,
 ) -> Optional[dict]:
     """Write ``err_a``, ``err_b`` and the ``error_model`` table.
 
@@ -188,6 +189,8 @@ def calibrate_error_model(
         A reflection of the check lies this far (nm^-1) past its crystal's limit.
     tolerance : float, default :data:`TOLERANCE`
         Largest relative disagreement at which a term keeps the model's value.
+    seed : int, default 1988
+        Seed of the reflections drawn for the check.
 
     Returns
     -------
@@ -242,7 +245,9 @@ def calibrate_error_model(
         "photon_share": json.dumps(emp["photon_share"]),
         "alpha": None if alpha is None else float(alpha),
         "offset_nm_inv": float(offset),
-        "scatter": json.dumps(_scatter(conn, boxes, factor_a, err_b, alpha, offset)),
+        "scatter": json.dumps(
+            _scatter(conn, boxes, factor_a, err_b, alpha, offset, seed)
+        ),
         "probixi_version": _probixi_version(),
     }
     conn.execute(
@@ -256,7 +261,7 @@ def calibrate_error_model(
     return record
 
 
-def _scatter(conn, boxes, factor_a, err_b, alpha, offset) -> dict:
+def _scatter(conn, boxes, factor_a, err_b, alpha, offset, seed) -> dict:
     # robust variance of y / sqrt(err_a) on the boxes, deviance residuals past the limit
     out = {}
     if boxes is not None and boxes["y"].size:
@@ -283,7 +288,7 @@ def _scatter(conn, boxes, factor_a, err_b, alpha, offset) -> dict:
               AND r.resolution_nm_inv > c.diffraction_limit_nm_inv + ? {gate}
               AND r.n_pixels > 0 AND r.background_model IS NOT NULL AND r.err_a > 0
               AND coalesce(r.n_masked, 0) = 0 AND coalesce(r.n_overlap, 0) = 0
-            USING SAMPLE reservoir({MODEL_VAR_SAMPLE} ROWS) REPEATABLE ({MODEL_VAR_SEED})
+            USING SAMPLE reservoir({MODEL_VAR_SAMPLE} ROWS) REPEATABLE ({int(seed)})
             """,
             [float(offset), *params],
         ).fetchnumpy()

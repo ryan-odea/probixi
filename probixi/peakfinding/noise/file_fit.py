@@ -7,7 +7,7 @@ from typing import Optional
 import torch
 
 from .model import ROBUST_K, NoiseModel
-from .radial_frame import FrameRadialNoise, RadialFit
+from .radial_frame import FIT_FRAMES, FrameRadialNoise, RadialFit
 
 __all__ = ["FileFit", "fit_file"]
 
@@ -15,10 +15,8 @@ __all__ = ["FileFit", "fit_file"]
 REFERENCE_FRAMES = 64
 # Share of each pixel's largest reference values left out (Bragg peaks)
 REFERENCE_TRIM = 0.05
-# Below this fraction of the reference level a frame is blank; below DARK_FRACTION, dark
-BLANK_FRACTION, DARK_FRACTION = 0.1, 1e-3
-# Frames per GPU call
-STACK = 16
+# A blank frame below this fraction of the reference level is dark
+DARK_FRACTION = 1e-3
 
 
 @dataclass
@@ -46,8 +44,17 @@ def _reference(x: torch.Tensor, ok: torch.Tensor):
 
 
 @torch.no_grad()
-def fit_file(noise: NoiseModel, source, views: bool = True) -> FileFit:
-    # the trimmed reference, then the model; views also feeds a radial model's running views
+def fit_file(
+    noise: NoiseModel,
+    source,
+    views: bool = True,
+    n_fit: int = FIT_FRAMES,
+    blank: float = 0.1,
+    batch: int = 16,
+) -> FileFit:
+    # the trimmed reference, then the model over up to n_fit frames, batch at a time;
+    # below `blank` of the reference level a frame is left out; views also feeds a
+    # radial model's running views
     n, mask = len(source), noise.valid_mask
 
     def read(idx):
@@ -73,8 +80,8 @@ def fit_file(noise: NoiseModel, source, views: bool = True) -> FileFit:
     fit = FileFit(n)
     use = []
     try:
-        for lo in range(0, n, STACK):
-            x, ok = read(range(lo, min(lo + STACK, n)))
+        for lo in range(0, n, batch):
+            x, ok = read(range(lo, min(lo + batch, n)))
             # the dark test over the values read: a missing value takes the reference level
             read_level = level(torch.where(ok, x, 0.0)) / level(ok.to(x)).clamp_min(
                 1e-12
@@ -82,7 +89,7 @@ def fit_file(noise: NoiseModel, source, views: bool = True) -> FileFit:
             x = torch.where(ok, x, centre)
             levels = zip(level(x).tolist(), read_level.tolist())
             for i, (lv, rl) in enumerate(levels, lo):
-                if reference > 0 and lv < BLANK_FRACTION * reference:
+                if min(blank, reference) > 0 and lv < blank * reference:
                     fit.blank.append(i)
                     if rl < DARK_FRACTION * reference:
                         fit.dark.append(i)
@@ -98,6 +105,8 @@ def fit_file(noise: NoiseModel, source, views: bool = True) -> FileFit:
             x, ok = read(idx)
             return torch.where(ok, x, centre)
 
-        dark = noise.dark_variance(read, fit.dark)
-        fit.radial = noise.fit_radial(filled, use, ceiling, centre, spread, dark)
+        dark = noise.dark_variance(read, fit.dark, batch)
+        fit.radial = noise.fit_radial(
+            filled, use, ceiling, centre, spread, dark, n_fit, batch
+        )
     return fit

@@ -21,6 +21,8 @@ from .blobs import (
 )
 from .neighborhood import (
     LOCAL_BG_CLIP_K,
+    LOCAL_INNER,
+    LOCAL_OUTER,
     annulus_count,
     gaussian_kernel_2d,
     local_mean_var,
@@ -266,8 +268,8 @@ class PeakFinder:
         eccentricity_max: float = 5.0,
         peakedness_min: float = 1.2,
         combination: Literal["pixel", "shrinkage", "calibrated"] = "shrinkage",
-        local_inner_radius: int = 4,
-        local_outer_radius: int = 9,
+        local_inner_radius: int = LOCAL_INNER,
+        local_outer_radius: int = LOCAL_OUTER,
         flux_variance: bool = False,
         flux_var_floor: float = 0.15,
         max_peaks: Optional[int] = None,

@@ -654,6 +654,18 @@ def test_by_file_fits_each_file_and_calibrates_on_the_first(
     assert calibrated == [(n, (n, 2 * n))]
 
 
+def test_by_file_adds_files_until_they_hold_the_seed_frames(
+    two_files, geom_path, monkeypatch
+):
+    monkeypatch.setattr("probixi.probixi.MIN_FILE_FRAMES", 1)
+    n = N_NOISE + 1
+    px = _by_file(two_files, geom_path)
+    px.calibrate(n_seed=n + 2, target_noise_peaks=5.0)
+    assert px.n_seed_frames == n + 2 and px.noise_fit.n_frames == 2 * n
+    px.calibrate(n_seed=N_NOISE, target_noise_peaks=5.0)
+    assert px.noise_fit.n_frames == n
+
+
 def test_by_file_takes_small_files_together(two_files, geom_path):
     assert _by_file(two_files, geom_path)._file_spans() == [(0, 2 * (N_NOISE + 1))]
 

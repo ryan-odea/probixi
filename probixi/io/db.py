@@ -140,6 +140,7 @@ _PEAK_COLUMNS = (
 
 #: largest enrich_p in the model-variance fit; --enrich-alpha default, TorchSX gate
 MODEL_VAR_ALPHA = 1e-3
+MODEL_VAR_SEED = 1988  # --random-seed default
 
 _SCHEMA = """
 CREATE TABLE geometry (
@@ -409,6 +410,8 @@ class DuckDBOffloader(_StreamWriter):
     error_model : bool, default True
         After that, write each reflection's error model (``err_a``, ``err_b``)
         with :func:`~probixi.io.errmodel.calibrate_error_model`.
+    random_seed : int, default 1988
+        Seed of the reflections drawn for both fits.
 
     Notes
     -----
@@ -435,6 +438,7 @@ class DuckDBOffloader(_StreamWriter):
         calibrate_model_var: bool = True,
         calibrate_alpha: Optional[float] = MODEL_VAR_ALPHA,
         error_model: bool = True,
+        random_seed: int = MODEL_VAR_SEED,
     ):
         super().__init__(
             path,
@@ -452,6 +456,7 @@ class DuckDBOffloader(_StreamWriter):
         self.calibrate_alpha = calibrate_alpha
         self.model_var_scale: Optional[float] = None
         self.error_model = bool(error_model)
+        self.random_seed = int(random_seed)
         self.error_model_record: Optional[dict] = None
         self._crystal_rows: list[tuple] = []
         self._frame_range = frame_range
@@ -492,13 +497,13 @@ class DuckDBOffloader(_StreamWriter):
             self._write_calibration()
             if self.calibrate_model_var and exc[0] is None:
                 self.model_var_scale = calibrate_model_variance(
-                    self._conn, alpha=self.calibrate_alpha
+                    self._conn, alpha=self.calibrate_alpha, seed=self.random_seed
                 )
                 if self.error_model:
                     from .errmodel import calibrate_error_model
 
                     self.error_model_record = calibrate_error_model(
-                        self._conn, alpha=self.calibrate_alpha
+                        self._conn, alpha=self.calibrate_alpha, seed=self.random_seed
                     )
             self._conn.execute(_INDEXES)
         finally:
@@ -1083,7 +1088,6 @@ def _unindexed_frame_row(
 
 
 MODEL_VAR_SAMPLE = 2_000_000
-MODEL_VAR_SEED = 1988
 MODEL_VAR_MIN_OBS = 1000
 MODEL_VAR_RANGE = (0.05, 20.0)
 MODEL_VAR_ITERS = 8
@@ -1153,6 +1157,7 @@ def calibrate_model_variance(
     conn,
     *,
     alpha: Optional[float] = MODEL_VAR_ALPHA,
+    seed: int = MODEL_VAR_SEED,
 ) -> Optional[float]:
     # k comes from unmasked reflections past their crystal's limit, to the run's limit
     tables = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
@@ -1189,7 +1194,7 @@ def calibrate_model_variance(
                   AND r.background_model_var > 0
                   AND coalesce(r.n_masked, 0) = 0 AND coalesce(r.n_overlap, 0) = 0
             ) AS past_limit
-            USING SAMPLE reservoir({MODEL_VAR_SAMPLE} ROWS) REPEATABLE ({MODEL_VAR_SEED})
+            USING SAMPLE reservoir({MODEL_VAR_SAMPLE} ROWS) REPEATABLE ({int(seed)})
             """,
             [float(n_bg), 10.0 / float(cut), *params],
         ).fetchnumpy()

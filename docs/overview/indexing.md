@@ -52,7 +52,7 @@ A candidate is accepted only when its refined cell matches the target, with sort
 
 ## Target-cell and camera-length correction
 
-The cell file need only be approximate. At calibration, and again after each of the first two sets of 200 accepted lattices, `probixi` replaces the target by the component-wise median of the refined cells when that median lies within the match window of the cell file. The cell and the camera length are degenerate only at low angle. A camera-length error moves a spot radially in proportion to its radius $\rho$, a cell-scale error by $\rho/\cos 2\theta$, so `probixi` fits the camera length to that curvature in the radial residuals of the seed lattices' indexed peaks, with each crystal's scale profiled out. A shift larger than 0.1% and five standard errors is applied, and the seeds are indexed again at the new distance, up to three times. `--no-cell-calibrate` disables both.
+The cell file need only be approximate. At calibration, and with `--random-read` again after each of the first two sets of 200 accepted lattices (`--cell-calibrate-after`), `probixi` replaces the target by the component-wise median of the refined cells when that median lies within the match window of the cell file. The cell and the camera length are degenerate only at low angle. A camera-length error moves a spot radially in proportion to its radius $\rho$, a cell-scale error by $\rho/\cos 2\theta$, so `probixi` fits the camera length to that curvature in the radial residuals of the seed lattices' indexed peaks, with each crystal's scale profiled out. A shift larger than 0.1% and five standard errors is applied, and the seeds are indexed again at the new distance, up to three times. `--no-cell-calibrate` disables both.
 
 ## Spot prediction
 

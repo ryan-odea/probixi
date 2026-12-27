@@ -32,9 +32,8 @@ from .seed import sphere_seed_candidates
 MIN_PEAKS_TO_INDEX = 5
 # Element type of an IndexStream: one lattice, or one frame carrying several.
 _ResultT = TypeVar("_ResultT", "IndexResult", "FrameIndexResult")
-# Peeling: same-lattice tolerance (relative Frobenius, any setting), min peaks per side
+# Peeling: same-lattice tolerance (relative Frobenius, any setting)
 DUPLICATE_LATTICE_TOL = 0.02
-MIN_PEAKS_PER_LATTICE = 6
 # (disk, annulus inner, outer) px for a few-pixel spot, when calibrate() did not run
 FALLBACK_RADII = (3.0, 4.0, 7.36)
 
@@ -305,13 +304,6 @@ class SeedConfig:
     def __post_init__(self) -> None:
         if self.max_lattices < 1:
             raise ValueError("max_lattices must be positive")
-        if (
-            self.max_index_peaks is not None
-            and self.max_index_peaks < MIN_PEAKS_PER_LATTICE
-        ):
-            raise ValueError(
-                f"max_index_peaks must be at least {MIN_PEAKS_PER_LATTICE}"
-            )
         for name in ("rank_sigma", "peel_radius"):
             value = getattr(self, name)
             if value is not None and (not math.isfinite(value) or value <= 0):
@@ -664,6 +656,9 @@ class Indexer:
         self.target_cell = target_cell
         self.seed = seed or SeedConfig()
         self.refine = refine or RefineConfig()
+        cap, least = self.seed.max_index_peaks, self.refine.min_indexed
+        if cap is not None and cap < least:
+            raise ValueError(f"max_index_peaks must be at least min_indexed ({least})")
         self.cell_match = cell_match or CellMatchConfig()
         self.integrate = integrate or IntegrateConfig()
         self.dtype = torch.float32
@@ -1065,8 +1060,8 @@ class Indexer:
         """Index up to ``SeedConfig.max_lattices`` lattices per frame.
 
         After each search the peaks an accepted lattice explains are removed,
-        and the rest are searched again while at least six peaks remain on
-        each side.
+        and the rest are searched again while at least
+        ``RefineConfig.min_indexed`` peaks remain on each side.
 
         Parameters
         ----------
@@ -1135,8 +1130,8 @@ class Indexer:
                     self.seed.peel_radius or self.q_tolerance
                 )
                 if (
-                    int(assigned.sum()) >= MIN_PEAKS_PER_LATTICE
-                    and int((~assigned).sum()) >= MIN_PEAKS_PER_LATTICE
+                    int(assigned.sum()) >= self.refine.min_indexed
+                    and int((~assigned).sum()) >= self.refine.min_indexed
                 ):
                     next_remaining[i] = tuple(
                         None if v is None else v[~assigned] for v in remaining[i]

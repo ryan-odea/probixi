@@ -180,6 +180,7 @@ def merge_streams(part_paths: Sequence[PathLike], output_path: PathLike) -> int:
 def merge_dbs(
     part_paths: Sequence[PathLike],
     output_path: PathLike,
+    random_seed: int = 1988,
 ) -> int:
     # union of the parts; metadata from the first readable one; returns frames indexed
     import duckdb
@@ -212,8 +213,8 @@ def merge_dbs(
                     conn.execute(f"INSERT INTO {tbl} SELECT * FROM {alias}.{tbl}")
             finally:
                 conn.execute(f"DETACH {alias}")
-        _db.calibrate_model_variance(conn)
-        calibrate_error_model(conn)
+        _db.calibrate_model_variance(conn, seed=random_seed)
+        calibrate_error_model(conn, seed=random_seed)
         conn.execute(_db._INDEXES)
         row = conn.execute("SELECT COUNT(*) FROM frames WHERE indexed").fetchone()
         n_indexed = row[0] if row else 0
@@ -380,6 +381,7 @@ def _calibrated(dev: torch.device, cfg: BlockConfig) -> Probixi:
         flux_variance=cfg.flux_variance,
         flux_var_floor=cfg.flux_var_floor,
         frame_screen_frac=cfg.frame_screen_frac,
+        fit_batch=cfg.batch_size,
         device=dev,
         random_seed=cfg.random_seed,
         seed=cfg.seed,
@@ -942,8 +944,10 @@ def run_data_parallel(
                 pass
         raise
 
-    merge = merge_dbs if cfg.db else merge_streams
-    merge(part_paths, output)
+    if cfg.db:
+        merge_dbs(part_paths, output, cfg.random_seed)
+    else:
+        merge_streams(part_paths, output)
 
     totals = {"frames": 0, "hits": 0, "indexed": 0, "crystals": 0}
     for part in part_paths:

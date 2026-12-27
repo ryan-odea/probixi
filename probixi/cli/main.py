@@ -202,7 +202,7 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     type=int,
     default=8,
     show_default=True,
-    help="Frames per batched refinement pass.",
+    help="Frames per batched refinement pass and per GPU call of the background fit.",
 )
 @click.option(
     "--max-lattices",
@@ -261,14 +261,15 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     default="online",
     show_default=True,
     help="online keeps updating the background after calibration; per_frame "
-    "rebuilds it for each frame.",
+    "rebuilds it for each frame. Only with --no-radial-noise.",
 )
 @click.option(
     "--warmup-frames",
     type=int,
     default=16,
     show_default=True,
-    help="Frames seen before zero-variance pixels are masked as dead.",
+    help="Frames seen before zero-variance pixels are masked as dead. "
+    "Only with --no-radial-noise.",
 )
 @click.option(
     "--noise-decay",
@@ -276,21 +277,23 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     default=1.0,
     show_default=True,
     help="Per-frame weight of the running background; 1 averages the run, "
-    "d < 1 remembers about 1/d frames.",
+    "d < 1 remembers about 1/d frames. Only with --no-radial-noise.",
 )
 @click.option(
     "--seed-frames",
     type=int,
     default=32,
     show_default=True,
-    help="Frames drawn at random to calibrate the noise model and threshold.",
+    help="Frames drawn at random to calibrate the noise model and threshold: from the "
+    "first files, as many as hold them, or from the whole run with --random-read.",
 )
 @click.option(
     "--random-seed",
     type=int,
     default=1988,
     show_default=True,
-    help="Seed for the draw of calibration and aperture-training frames.",
+    help="Seed for the draw of calibration and aperture-training frames, and of the "
+    "reflections that check a database's error model.",
 )
 @click.option(
     "--target-noise-peaks",
@@ -304,7 +307,7 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     default=None,
     help="Whiten each pixel against the variance predicted at its frame's own "
     "level. Default: decided at calibration, on when the background changes "
-    "between shots beyond photon noise.",
+    "between shots beyond photon noise. Only with --no-radial-noise.",
 )
 @click.option(
     "--flux-var-floor",
@@ -312,7 +315,7 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     default=0.15,
     show_default=True,
     help="Lower bound on the flux-scaled variance, as a fraction of the running "
-    "variance.",
+    "variance. Only with --no-radial-noise.",
 )
 @click.option(
     "--panel",
@@ -358,7 +361,8 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
 @click.option(
     "--force-all",
     is_flag=True,
-    help="Disable the blank-shot screen so every frame trains the background.",
+    help="Let blank shots train the background too, in the fit of each file and in "
+    "the running statistics.",
 )
 @click.option(
     "--no-refine-cell",
@@ -400,8 +404,8 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     default=True,
     show_default=True,
     help="Re-centre the target cell on the median refined cell of the "
-    "calibration lattices, then twice more during the run, and re-fit the "
-    "camera length.",
+    "calibration lattices, then twice more during a run with --random-read, and "
+    "re-fit the camera length.",
 )
 @click.option(
     "--accelerated-calibration/--reference-calibration",
@@ -415,15 +419,16 @@ def _run_multi_gpu(device_list: Optional[list], opts: dict, refine, integrate) -
     type=int,
     default=200,
     show_default=True,
-    help="Accepted lattices pooled before each re-centring during the run.",
+    help="Accepted lattices pooled before each re-centring during a run with "
+    "--random-read.",
 )
 @click.option(
     "--random-read",
     is_flag=True,
     default=False,
     help="Calibrate on frames drawn at random from the whole run and follow the "
-    "background along it. By default the run constants come from the first file "
-    "(of each --recalibrate-every block) and the background is fitted to each "
+    "background along it. By default the run constants come from the first files "
+    "(of each --recalibrate-every block), as many as hold the --seed-frames, and the background is fitted to each "
     "file on its own frames, which reads every file once.",
 )
 @click.option(
@@ -559,6 +564,7 @@ def main(
         cell_calibrate_after=cell_calibrate_after,
         accelerated_calibration=accelerated_calibration,
         frame_screen_frac=0.0 if force_all else Probixi.frame_screen_frac,
+        fit_batch=max(1, batch_size),
         by_file=not random_read,
         radial_noise=radial_noise,
     )
@@ -731,6 +737,7 @@ def main(
     )
     if is_duckdb_path(output):
         offloader = DuckDBOffloader
+        offload_kwargs["random_seed"] = random_seed
         offload_kwargs["calibration"] = lambda: probixi.calibration_summary
         offload_kwargs["frame_range"] = (
             start or 0,
